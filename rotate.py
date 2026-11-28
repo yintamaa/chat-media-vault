@@ -272,9 +272,13 @@ def prune(db, remote, days):
 
 
 def backup_key(db, remote):
-    path = recovery.verify_or_upload(STATE, remote, GPG, drive, download)
+    path, passpath = recovery.verify_or_upload(STATE, remote, GPG, drive, download)
     with db:
         db.execute("INSERT OR REPLACE INTO meta VALUES('verified_key_copy',?)", (path,))
+        if passpath:
+            db.execute("INSERT OR REPLACE INTO meta VALUES('verified_passphrase_copy',?)", (passpath,))
+    if passpath:
+        print("已使用网盘托管的口令恢复并核对密钥。", flush=True)
     print(f"密钥已从网盘取回并通过解密校验：{path}", flush=True)
 
 

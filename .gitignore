@@ -12,3 +12,4 @@ archive-id.txt
 service-label
 gnupg/
 pending/
+*.passphrase

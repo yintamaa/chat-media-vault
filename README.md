@@ -18,7 +18,7 @@ open -a Terminal "$HOME/Library/Application Support/ChatMediaArchive/authorize.c
 
 程序读取 QQ 的 Pic、Video、File、Emoji、Ptt 和微信的 msg/attach、msg/video、msg/file。创建或变更满 7 天的附件进入队列。归档保留容器内的相对路径，云端目录位于 我的应用数据/bdpan，目录名为 ChatMediaArchive- 加本机配置中的 archive_id。每个压缩包使用 GnuPG 对称加密。默认每包最多 64 MiB 原始数据或 1,000 个文件，超过 64 MiB 的单个附件单独打包，临时空间不足时留待重试。
 
-安装位置为 `~/Library/Application Support/ChatMediaArchive`。首次运行 `rotate.py init` 生成本机配置和随机恢复密钥。请将 **recovery.key** 另存到自己的密码管理器或其他独立安全位置。换机恢复附件时需要该密钥。程序首次上传时用随机标记文件绑定专属云端目录；云端包长期保留。目录、密钥和索引均存放在仓库之外。
+安装位置为 `~/Library/Application Support/ChatMediaArchive`。首次运行 `rotate.py init` 生成本机配置和随机恢复密钥。换机恢复附件时需要该密钥；可按下文配置百度账号托管口令，或独立保管口令。程序首次上传时用随机标记文件绑定专属云端目录；云端包长期保留。目录、密钥和索引均存放在仓库之外。
 
 通过百度官方 bdpan 的网页授权登录目标账号。双击安装目录下的 `authorize.command`，阅读官方安全提示后在终端输入 yes。程序会打开授权页面。网页授权完成后回终端按回车，即可检查登录状态并立即启动归档。后台由专属的 Chat Media Vault.app 执行。macOS 首次询问是否允许读取其他应用的数据时，请确认 QQ 和微信附件访问权限。launchd 每小时检查一次。首次登录后开始归档，成功后间隔七天再运行。要立即运行，可执行以下命令。
 
@@ -29,7 +29,7 @@ launchctl kickstart "gui/$(id -u)/$(cat "$STATE/service-label")"
 
 运行记录见安装目录中的 `run.log` 和 `error.log`。脚本的 `scan` 命令统计符合年龄条件的文件。已收到的包会回下载、比对 SHA-256、解密并逐个文件核验，成功后写入 `index.sqlite`。中断时程序在下次运行继续上传同一个未完成的包。
 
-`config.json` 中的 `local_retention_days` 默认为 `null`（保留本机原件）。设为 90 或 30 后，后续归档会再次回下载对应云端包，校验包和本地文件，清理超过该天数且内容未变的本地原件。原应用中的旧附件此后可能需要手动恢复。修改保留时间前应单独保存恢复密钥。
+`config.json` 中的 `local_retention_days` 默认为 `null`（保留本机原件）。设为 90 或 30 后，后续归档会再次回下载对应云端包，校验包和本地文件，清理超过该天数且内容未变的本地原件。原应用中的旧附件此后可能需要手动恢复。开启本地清理前应验证所选的密钥恢复方式。
 
 ## 把恢复密钥备份到百度网盘
 
@@ -41,7 +41,28 @@ launchctl kickstart "gui/$(id -u)/$(cat "$STATE/service-label")"
 "$HOME/Library/Application Support/ChatMediaArchive/backup-key.command"
 ```
 
-**换机恢复需要两样东西**：网盘中的密钥副本，以及与它配套的独立口令。这里使用的登录钥匙串存储在本机。应通过密码管理器、加密备份或另一可信设备独立保管一份口令。可在「钥匙串访问」中按上述服务名和账户名查找。仅凭百度账号无法解开自动生成的密钥副本。旧版手工口令生成的云端文件仍使用各自原来的口令。
+### 以百度账号作为唯一恢复凭据
+
+在本机 `config.json` 加入布尔配置 `"baidu_passphrase_escrow": true`，然后运行一次上面的密钥备份命令。之后每轮归档会自动维护云端的一对同名文件：
+
+- `recovery-key-auto-<版本>.gpg` 保存加密后的附件恢复密钥。
+- `recovery-key-auto-<版本>.passphrase` 保存可直接使用的解密口令。**能读取这两个文件的人可以解密附件。**
+
+程序上传后会重新下载这两个文件，用下载的口令解开下载的密钥副本，并与本机原件比对。换机时登录同一百度账号，下载这一对文件及所需附件包，即可执行：
+
+```sh
+umask 077
+KEYDIR="$(mktemp -d)"
+KEY="$KEYDIR/recovery.key"
+PAIR="$HOME/Downloads/recovery-key-auto-实际版本"
+gpg --batch --pinentry-mode loopback --passphrase-file "$PAIR.passphrase" --output "$KEY" --decrypt "$PAIR.gpg"
+```
+
+托管使用明确开启的配置；旧安装及省略该字段的配置继续使用本机钥匙串。将开关设回 false 只影响后续上传，已经托管的口令仍在网盘中。
+
+### 仅使用本机钥匙串的归档
+
+换机时需能取回相应口令，可在「钥匙串访问」中按上述服务名和账户名查找并另行备份。旧版手工口令生成的云端文件使用各自原来的口令。
 
 从百度网盘下载密钥副本后，如当前 Mac 的登录钥匙串中已有对应口令，可在终端执行：
 

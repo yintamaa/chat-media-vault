@@ -34,8 +34,26 @@ def keychain_password(archive_id):
     return value
 
 
+def escrow_password(remote, name, password, drive, download):
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        passfile = folder / name
+        fd = os.open(passfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(password)
+        drive("upload", str(passfile), remote + "/" + name)
+        readback = folder / "readback"
+        readback.mkdir()
+        saved = download(remote, name, readback, hashlib.sha256(password).hexdigest())
+        return saved.read_bytes()
+
+
 def verify_or_upload(state, remote, gpg, drive, download):
-    archive_id = json.loads((state / "config.json").read_text())["archive_id"]
+    config = json.loads((state / "config.json").read_text())
+    archive_id = config["archive_id"]
+    escrow = config.get("baidu_passphrase_escrow", False)
+    if type(escrow) is not bool:
+        raise ValueError("baidu_passphrase_escrow 应为 true 或 false")
     with (state / "key-backup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         password = keychain_password(archive_id)
@@ -47,10 +65,11 @@ def verify_or_upload(state, remote, gpg, drive, download):
         version = hashlib.sha256(archive_id.encode() + password + original).hexdigest()[:32]
         name = f"recovery-key-auto-{version}.gpg"
         package = state / name
-        cmd = [str(gpg), "--no-options", "--homedir", str(state / "gnupg"), "--batch",
+        options = ["--batch",
                "--no-symkey-cache", "--pinentry-mode", "loopback", "--passphrase-fd", "0"]
         with tempfile.TemporaryDirectory(dir=state, prefix="key-work-") as tmp:
             folder = Path(tmp)
+            cmd = [str(gpg), "--no-options", "--homedir", str(state / "gnupg"), *options]
             if not package.exists():
                 staged = folder / name
                 subprocess.run(cmd + ["--cipher-algo", "AES256", "--output", str(staged),
@@ -60,8 +79,11 @@ def verify_or_upload(state, remote, gpg, drive, download):
             # bdpan reuses identical uploads; retaining the ciphertext also makes retries idempotent.
             drive("upload", str(package), remote + "/" + name)
             verified = download(remote, name, folder, digest)
-            restored = subprocess.run(cmd + ["--decrypt", str(verified)], input=password + b"\n",
+            unwrap_password = password + b"\n"
+            if escrow:
+                unwrap_password = escrow_password(remote, package.stem + ".passphrase", unwrap_password, drive, download)
+            restored = subprocess.run(cmd + ["--decrypt", str(verified)], input=unwrap_password,
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
             if not secrets.compare_digest(restored.stdout, original):
                 raise RuntimeError("云端密钥副本未通过解密校验")
-        return remote + "/" + name
+        return remote + "/" + name, (remote + "/" + package.stem + ".passphrase" if escrow else None)
