@@ -5,6 +5,7 @@ import contextlib
 from decimal import Decimal
 import datetime
 import fcntl
+import functools
 import gzip
 import hashlib
 import json
@@ -24,7 +25,9 @@ import uuid
 import recovery
 
 HOME = Path.home()
-STATE = HOME / "Library/Application Support/ChatMediaArchive"
+WSL = recovery.WSL
+# On Windows everything runs inside WSL, where bdpan is supported, and reads attachments through /mnt.
+STATE = HOME / (".local/share/ChatMediaArchive" if WSL else "Library/Application Support/ChatMediaArchive")
 BASE = HOME / "Library/Containers"
 BDPAN = HOME / ".local/bin/bdpan"
 GPG = next((p for p in ("/opt/homebrew/bin/gpg", "/usr/local/bin/gpg") if os.access(p, os.X_OK)),
@@ -33,12 +36,39 @@ MIB = 1024 ** 2
 BATCH = 64 * MIB
 LIMIT = 1000
 WEEK = 7 * 86400
-PATTERNS = [
-    *(f"com.tencent.qq/Data/Library/Application Support/QQ/*/nt_data/{kind}"
-      for kind in ("Pic", "Video", "File", "Emoji", "Ptt")),
-    *(f"com.tencent.xinWeChat/Data/Documents/xwechat_files/*/msg/{kind}"
-      for kind in ("attach", "video", "file")),
+QQ_KINDS = ("Pic", "Video", "File", "Emoji", "Ptt")
+WECHAT_KINDS = ("attach", "video", "file")
+MAC_PATTERNS = [
+    *(f"com.tencent.qq/Data/Library/Application Support/QQ/*/nt_data/{kind}" for kind in QQ_KINDS),
+    *(f"com.tencent.xinWeChat/Data/Documents/xwechat_files/*/msg/{kind}" for kind in WECHAT_KINDS),
 ]
+# Windows QQ NT and WeChat 4.x. Each tree lives under its own folder, recorded in windows.json.
+WINDOWS_PATTERNS = [
+    *(f"Tencent Files/*/nt_qq/nt_data/{kind}" for kind in QQ_KINDS),
+    *(f"xwechat_files/*/msg/{kind}" for kind in WECHAT_KINDS),
+]
+PATTERNS = WINDOWS_PATTERNS if WSL else MAC_PATTERNS
+ALL_PATTERNS = MAC_PATTERNS + WINDOWS_PATTERNS
+
+
+@functools.lru_cache(maxsize=None)
+def windows_folders():
+    try:
+        folders = json.loads((STATE / "windows.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("未找到 Windows 目录配置 windows.json，请重新运行 install.py") from exc
+    return {key: Path(value) for key, value in folders.items()}
+
+
+def source_root(app_dir):
+    """Return the folder that archive paths starting with app_dir are relative to."""
+    if not WSL:
+        return BASE
+    return windows_folders()["qq" if app_dir == "Tencent Files" else "wechat"]
+
+
+def locate(rel):
+    return source_root(rel.split("/", 1)[0]) / rel
 
 
 def roots():
@@ -46,14 +76,16 @@ def roots():
     groups = {}
     for pattern in PATTERNS:
         prefix, suffix = pattern.split("/*/")
-        groups.setdefault(BASE / prefix, []).append(suffix)
-    for parent, suffixes in groups.items():
+        base = source_root(prefix.split("/", 1)[0])
+        groups.setdefault((base, base / prefix), []).append(suffix)
+    for (base, parent), suffixes in groups.items():
         try:
             accounts = list(parent.iterdir())
         except FileNotFoundError:
             continue
         except PermissionError as exc:
-            raise PermissionError(f"macOS 拒绝访问 {parent}。请允许 Chat Media Vault 访问其他应用的数据。") from exc
+            hint = "请检查 WSL 对该目录的访问权限。" if WSL else "请允许 Chat Media Vault 访问其他应用的数据。"
+            raise PermissionError(f"系统拒绝访问 {parent}。{hint}") from exc
         for account in accounts:
             if not account.is_dir() or account.is_symlink():
                 continue
@@ -64,7 +96,7 @@ def roots():
                 except FileNotFoundError:
                     continue
                 if stat.S_ISDIR(st.st_mode) and root.resolve() == root:
-                    yield root
+                    yield base, root
 
 
 def fail(error):
@@ -77,7 +109,7 @@ def signature(st):
 
 def candidates():
     cutoff = time.time() - 7 * 86400
-    for root in roots():
+    for base, root in roots():
         for directory, _, names in os.walk(root, onerror=fail):
             for name in names:
                 path = Path(directory) / name
@@ -86,7 +118,7 @@ def candidates():
                 except FileNotFoundError:
                     continue
                 if stat.S_ISREG(st.st_mode) and st.st_ctime < cutoff and st.st_mtime < cutoff:
-                    yield str(path.relative_to(BASE)), signature(st)
+                    yield path.relative_to(base).as_posix(), signature(st)
 
 
 def gpg():
@@ -114,6 +146,8 @@ class HashReader:
 
 
 def pack(batch):
+    """Pack the batch and return how many files were locked by another program."""
+    locked = 0
     with tempfile.TemporaryDirectory(dir=STATE, prefix="build-") as tmp:
         work = Path(tmp) / "pending"
         work.mkdir()
@@ -125,12 +159,16 @@ def pack(batch):
             with proc.stdin, gzip.GzipFile(fileobj=proc.stdin, mode="wb", compresslevel=1) as gz, \
                     tarfile.open(fileobj=gz, mode="w|") as tar:
                 for rel, sig in batch:
-                    path = BASE / rel
+                    path = locate(rel)
                     if path.resolve() != path:
                         continue
                     try:
                         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                     except FileNotFoundError:
+                        continue
+                    except PermissionError:
+                        # Windows denies opening a file another program holds; it is retried next run.
+                        locked += 1
                         continue
                     with os.fdopen(fd, "rb") as src:
                         st = os.fstat(fd)
@@ -150,6 +188,7 @@ def pack(batch):
         if rows:
             (work / "manifest.json").write_text(json.dumps([filename, rows], ensure_ascii=False))
             work.rename(STATE / "pending")
+    return locked
 
 
 def drive(*args):
@@ -248,9 +287,9 @@ def finish(db, remote):
 def prune(db, remote, days):
     cutoff_ns = int((time.time() - days * 86400) * 1e9)
     by_package = {}
-    allow = tuple(roots())
+    allow = tuple(root for _, root in roots())
     for rel, raw, sha, name, digest in db.execute("SELECT * FROM files"):
-        path = BASE / rel
+        path = locate(rel)
         if not any(r in path.parents for r in allow) or path.resolve() != path:
             continue
         sig = json.loads(raw)
@@ -270,7 +309,8 @@ def prune(db, remote, days):
                     if signature(os.fstat(src.fileno())) == sig and copy_hash(src) == sha:
                         if signature(path.lstat()) == sig:
                             path.unlink()
-            except FileNotFoundError:
+            except (FileNotFoundError, PermissionError):
+                # A file the chat app holds open on Windows stays until a later run.
                 continue
 
 
@@ -298,6 +338,8 @@ def rotate(db, force):
     prepare_remote(db, remote)
     backup_key(db, remote)
     if not list(roots()):
+        if WSL:
+            raise RuntimeError(f"未能读取 QQ 或微信附件目录。请确认本机存在附件，或在 {STATE / 'windows.json'} 中修改数据目录。")
         raise RuntimeError("未能读取 QQ 或微信附件目录。请在 macOS 的其他应用数据访问提示中允许 Chat Media Vault，并确认本机存在附件。")
     finish(db, remote)
     batch, size, deferred = [], 0, 0
@@ -306,7 +348,7 @@ def rotate(db, force):
         if row and json.loads(row[0]) == sig:
             continue
         if batch and (size + sig[2] > BATCH or len(batch) >= LIMIT):
-            pack(batch)
+            deferred += pack(batch)
             finish(db, remote)
             batch, size = [], 0
         # A large single attachment gets its own pack if two copies fit on disk.
@@ -316,19 +358,19 @@ def rotate(db, force):
         batch.append((rel, sig))
         size += sig[2]
     if batch:
-        pack(batch)
+        deferred += pack(batch)
         finish(db, remote)
     if days is not None:
         prune(db, remote, days)
     if deferred:
-        raise RuntimeError(f"临时空间不足，{deferred} 个附件等待重试")
+        raise RuntimeError(f"{deferred} 个附件因临时空间不足或文件被占用，等待重试")
     with db:
         db.execute("INSERT OR REPLACE INTO meta VALUES('completed',?)", (str(time.time()),))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["init", "scan", "run", "scheduled", "backup-key"])
+    parser.add_argument("action", choices=["init", "scan", "run", "scheduled", "backup-key", "show-passphrase"])
     action = parser.parse_args().action
     os.umask(0o077)
     if action == "scan":
@@ -339,6 +381,10 @@ def main():
         print(f"{n} 个候选附件，{size / 1e9:.2f} GB")
         return
     STATE.mkdir(exist_ok=True, parents=True, mode=0o700)
+    if action == "show-passphrase":
+        config = json.loads((STATE / "config.json").read_text())
+        print(recovery.show_password(STATE, config["archive_id"]).decode())
+        return
     if action == "backup-key":
         config = json.loads((STATE / "config.json").read_text())
         remote = "ChatMediaArchive-" + config["archive_id"]

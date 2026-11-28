@@ -6,6 +6,8 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 
+WSL = sys.platform.startswith("linux") and "microsoft" in os.uname().release.lower()
+
 
 def login(confirmed=False):
     args = [Path.home() / ".local/bin/bdpan", "login", "--json", "--no-check-update",
@@ -30,7 +32,8 @@ def main():
         parsed = urlsplit(url)
         if parsed.scheme != "https" or not parsed.hostname:
             raise ValueError("bdpan 返回的授权链接格式异常")
-        if subprocess.run(["/usr/bin/open", url], capture_output=True).returncode:
+        opener = ["rundll32.exe", "url.dll,FileProtocolHandler", url] if WSL else ["/usr/bin/open", url]
+        if subprocess.run(opener, capture_output=True).returncode:
             print("请在可信设备的浏览器打开官方客户端返回的链接：", url)
         else:
             print("已打开百度授权页。")
@@ -39,8 +42,10 @@ def main():
     if data.get("status") != "authenticated":
         raise RuntimeError("授权尚未完成。可以在网页完成授权后再次打开此入口。")
     label = (Path(__file__).resolve().parent / "service-label").read_text().strip()
-    service = f"gui/{os.getuid()}/{label}"
-    subprocess.run(["/bin/launchctl", "kickstart", service], check=True)
+    if WSL:
+        subprocess.run(["schtasks.exe", "/Run", "/TN", label], check=True, stdout=subprocess.DEVNULL)
+    else:
+        subprocess.run(["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/{label}"], check=True)
     print("百度网盘已授权，已请求立即运行归档任务。")
 
 

@@ -36,7 +36,7 @@ class KeyBackupTest(unittest.TestCase):
 
             password = os.urandom(32).hex().encode()
             with patch.object(rotate, "STATE", state), patch.object(rotate, "drive", side_effect=drive), \
-                    patch.object(recovery, "keychain_password", return_value=password):
+                    patch.object(recovery, "wrap_password", return_value=password):
                 with patch("sys.argv", ["rotate.py", "init"]):
                     rotate.main()
                 original = (state / "recovery.key").read_bytes()

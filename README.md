@@ -1,8 +1,8 @@
 # Chat Media Vault
 
-**把 Mac 上微信、QQ 多年积攒的图片、视频和文件，加密归档到你自己的百度网盘，为磁盘腾出空间。**
+**把电脑上微信、QQ 多年积攒的图片、视频和文件，加密归档到你自己的百度网盘，为磁盘腾出空间。**
 
-Mac 提示磁盘空间不足，排查到最后，占用最多的往往是微信和 QQ：多年的群聊图片、视频和转发文件堆积在 `~/Library/Containers` 中，动辄几十 GB。直接删除可能丢失日后需要的资料，手动整理又难以下手，应用自带的清理功能也无法区分哪些文件还有用。
+电脑提示磁盘空间不足，排查到最后，占用最多的往往是微信和 QQ：多年的群聊图片、视频和转发文件堆积在应用数据目录中，动辄几十 GB。直接删除可能丢失日后需要的资料，手动整理又难以下手，应用自带的清理功能也无法区分哪些文件还有用。
 
 Chat Media Vault 在后台把旧附件分批加密并上传到你的百度网盘，每个包都会重新下载并核验。云端副本确认完好后，再按你设定的天数清理本机原件。需要时，可将附件恢复到微信、QQ 原来的目录。
 
@@ -10,12 +10,12 @@ Chat Media Vault 在后台把旧附件分批加密并上传到你的百度网盘
 - **数据只存放在你自己的网盘**：通过百度官方 bdpan 网页授权上传，不经过任何第三方服务器。
 - **加密存储**：每个包使用 GnuPG 对称加密。默认配置下，网盘中只有密文。
 - **逐包核验**：上传后重新下载、比对 SHA-256、解密并逐个文件核对，确认无误才记入索引。
-- **恢复到原路径**：按应用和聊天账号目录重建，支持全部恢复或单包恢复，更换 Mac 后同样可以取回。
-- **无人值守**：安装后由 launchd 定时运行，中断后从未完成的包继续上传。
+- **恢复到原路径**：按应用和聊天账号目录重建，支持全部恢复或单包恢复，更换电脑后同样可以取回。
+- **无人值守**：安装后由 macOS launchd 或 Windows 计划任务定时运行，中断后从未完成的包继续上传。
 
-适用于 macOS 版微信和 QQ。归档只覆盖附件，聊天记录数据库不在备份范围内。
+支持 macOS 版微信和 QQ。Windows 版微信 4.x 和 QQ NT 通过 WSL [实验性支持](#在-windows-上使用实验性)。归档只覆盖附件，聊天记录数据库不在备份范围内。
 
-## 安装
+## 在 macOS 上安装
 
 需要 macOS、Python 3.9 或更新版本、GnuPG 及百度官方 bdpan 3.9.0。请按[百度网盘官方说明](https://github.com/baidu-netdisk/bdpan-storage)安装客户端到 `~/.local/bin/bdpan`。系统 Python 可通过 Apple Command Line Tools 安装（`xcode-select --install`），GnuPG 可通过 Homebrew 安装。
 
@@ -25,6 +25,32 @@ git clone https://github.com/yintamaa/chat-media-vault.git
 cd chat-media-vault
 /usr/bin/python3 install.py
 open -a Terminal "$HOME/Library/Application Support/ChatMediaArchive/authorize.command"
+```
+
+## 在 Windows 上使用（实验性）
+
+百度官方 bdpan 暂不支持原生 Windows，因此 Windows 版在 WSL 中运行，经 `/mnt` 读取微信 4.x 和 QQ NT 的附件。该方式尚未在真实 Windows 环境中验证。开启本机清理前，请先完成一次恢复演练。
+
+需要 Windows 10 或 11 并已安装 WSL（在 PowerShell 中执行 `wsl --install`，默认安装 Ubuntu）。在 WSL 终端中按[百度网盘官方说明](https://github.com/baidu-netdisk/bdpan-storage)将 bdpan 安装到 `~/.local/bin/bdpan`，然后执行：
+
+```sh
+sudo apt install -y gnupg git python3
+git clone https://github.com/yintamaa/chat-media-vault.git
+cd chat-media-vault
+/usr/bin/python3 install.py
+~/.local/share/ChatMediaArchive/authorize.command
+```
+
+安装程序读取 Windows 的「文档」和「下载」文件夹，写入 `~/.local/share/ChatMediaArchive/windows.json`，并默认在「文档」中查找 `xwechat_files` 和 `Tencent Files`。如已在微信或 QQ 设置中更改存储位置（例如移到 D 盘），请将 `wechat` 或 `qq` 改为包含上述文件夹的目录，并使用 WSL 路径格式，如 `/mnt/d/WeChatData`。
+
+后台任务注册为 Windows 计划任务 `ChatMediaVault-<archive_id>`，名称记录在安装目录的 `service-label` 中，登录 Windows 期间每小时检查一次。恢复密钥的包装口令通过 Windows 数据保护接口（DPAPI）绑定当前 Windows 账户，保存在安装目录的 `passphrase-<archive_id>.dpapi` 中。重装系统或更换电脑后，DPAPI 无法再解开该文件。请运行 `~/.local/share/ChatMediaArchive/rotate.py show-passphrase` 并另行保管输出的口令，或开启下文的百度账号托管。
+
+下文命令中的 `$HOME/Library/Application Support/ChatMediaArchive` 在 Windows 上对应 `~/.local/share/ChatMediaArchive`，均在 WSL 终端中执行。立即运行归档和停用定时任务分别使用以下命令：
+
+```sh
+STATE=~/.local/share/ChatMediaArchive
+schtasks.exe /Run /TN "$(cat "$STATE/service-label")"
+schtasks.exe /Delete /TN "$(cat "$STATE/service-label")" /F
 ```
 
 ## 归档与轮转
@@ -93,7 +119,7 @@ ARCHIVE_ID="替换为对应目录的16位编号"
 
 ## 恢复到微信、QQ 的原路径
 
-适用于使用上述目录布局的 macOS 微信和 QQ。每位用户授权自己的百度账号；从新电脑恢复时，选取**原电脑的云端归档目录**。恢复程序按归档内保存的应用、聊天账号子目录和文件名重建路径。旧版应用使用的其他目录布局以及 Windows、手机端不在当前支持范围。
+适用于使用上述目录布局的 macOS 和 Windows 版微信、QQ。每位用户授权自己的百度账号；从新电脑恢复时，选取**原电脑的云端归档目录**。恢复程序按归档内保存的应用、聊天账号子目录和文件名重建路径。macOS 与 Windows 的目录布局不同，跨平台恢复时请使用 `--to` 恢复到单独目录。旧版应用使用的其他目录布局以及手机端不在当前支持范围。
 
 安装后，可直接双击安装目录中的 **restore.command**，从当前百度账号的归档中选择一个，再选择原位置或下载目录。也可以在终端使用下面的命令。
 

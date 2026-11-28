@@ -31,6 +31,9 @@ class RoundTrip(unittest.TestCase):
             remote = Path(tmp) / "remote"
             remote.mkdir()
             stack.enter_context(patch.object(rotate, "BASE", base))
+            # Pin the macOS layout so the round trip also runs under WSL.
+            stack.enter_context(patch.object(rotate, "WSL", False))
+            stack.enter_context(patch.object(rotate, "PATTERNS", rotate.MAC_PATTERNS))
             stack.enter_context(patch.object(rotate, "STATE", state))
             stack.enter_context(patch("sys.argv", ["rotate", "init"]))
             rotate.main()

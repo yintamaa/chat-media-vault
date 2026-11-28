@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Restore archived macOS QQ and WeChat attachments to their original relative paths."""
+"""Restore archived QQ and WeChat attachments to their original relative paths."""
 import argparse
 import contextlib
 import json
@@ -57,11 +57,11 @@ def decrypt(source, dest, passfile, gpg_home):
                     "--output", dest, "--decrypt", source], check=True, stderr=subprocess.DEVNULL)
 
 
-def parts_for(member):
+def parts_for(member, patterns):
     parts = tuple(member.name.split("/"))
     if not member.isfile() or any(part in ("", ".", "..") or "\0" in part for part in parts):
         raise ValueError("归档包含不安全的路径或文件类型")
-    for pattern in rotate.PATTERNS:
+    for pattern in patterns:
         prefix = pattern.split("/")
         if len(parts) > len(prefix) and all(a == "*" or a == b for a, b in zip(prefix, parts)):
             return parts
@@ -115,10 +115,11 @@ def restore_file(parent, name, member, contents):
         os.unlink(temp, dir_fd=parent)
 
 
-def extract(package, destination, seen):
+def extract(package, destination, seen, patterns=rotate.ALL_PATTERNS):
+    """Restore under destination, or under each app's own folder when destination is None."""
     counts = dict(restored=0, identical=0, conflicts=0)
     with tarfile.open(package, mode="r:gz") as tar:
-        members = [(member, parts_for(member)) for member in tar.getmembers()]
+        members = [(member, parts_for(member, patterns)) for member in tar.getmembers()]
         names = {m.name for m, _ in members}
         if len(names) != len(members):
             raise ValueError("归档中存在重复路径")
@@ -126,7 +127,13 @@ def extract(package, destination, seen):
             if member.name in seen:
                 continue
             try:
-                with parent_directory(destination, parts[:-1]) as parent, tar.extractfile(member) as contents:
+                if destination is None:
+                    root = rotate.source_root(parts[0])
+                    # A replacement computer may not have the app folder yet.
+                    root.mkdir(parents=True, exist_ok=True)
+                else:
+                    root = destination
+                with parent_directory(root, parts[:-1]) as parent, tar.extractfile(member) as contents:
                     outcome = restore_file(parent, parts[-1], member, contents)
             except OSError as exc:
                 if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
@@ -140,6 +147,7 @@ def extract(package, destination, seen):
 
 
 def restore(vault, pack, destination, keyfile=None, key_version=None):
+    """destination None restores into the current platform's original attachment folders."""
     if not VAULT_NAME.fullmatch(vault):
         raise ValueError("请输入网盘中的归档目录名 ChatMediaArchive- 加 16 位编号")
     files = {r["server_filename"]: r for r in remote_files(vault) if not r["isdir"]}
@@ -151,7 +159,12 @@ def restore(vault, pack, destination, keyfile=None, key_version=None):
         packs = [pack]
     if not packs:
         raise ValueError("未找到附件包")
-    destination.mkdir(parents=True, exist_ok=True)
+    if destination is None:
+        # Original paths only accept this platform's layout; other layouts can go to --to.
+        patterns = rotate.PATTERNS
+    else:
+        patterns = rotate.ALL_PATTERNS
+        destination.mkdir(parents=True, exist_ok=True)
     seen = set()
     total = dict(restored=0, identical=0, conflicts=0)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="cmv-") as tmp:
@@ -176,7 +189,7 @@ def restore(vault, pack, destination, keyfile=None, key_version=None):
                 encrypted = fetch(vault, name, folder)
                 payload = folder / "payload.tar.gz"
                 decrypt(encrypted, payload, keyfile, home)
-                counts = extract(payload, destination, seen)
+                counts = extract(payload, destination, seen, patterns)
                 for k, v in counts.items():
                     total[k] += v
                 print(f"{name} 已恢复 {counts['restored']}，已有相同文件 {counts['identical']}，冲突 {counts['conflicts']}", flush=True)
@@ -204,9 +217,9 @@ def interactive():
     if choice not in ("1", "2"):
         raise ValueError("目标编号无效")
     if choice == "1":
-        destination = rotate.BASE
+        destination = None
     else:
-        downloads = Path.home() / "Downloads"
+        downloads = rotate.windows_folders()["downloads"] if rotate.WSL else Path.home() / "Downloads"
         downloads.mkdir(exist_ok=True)
         destination = Path(tempfile.mkdtemp(prefix="chat-restored-", dir=downloads))
     key = None
@@ -216,7 +229,7 @@ def interactive():
         if vault == "ChatMediaArchive-" + json.loads(config.read_text())["archive_id"]:
             key = localkey
     counts = restore(vault, None, destination, key)
-    print(f"目标目录：{destination}；已恢复 {counts['restored']}，已有相同文件 {counts['identical']}，冲突 {counts['conflicts']}")
+    print(f"目标目录：{destination or '微信、QQ 原目录'}；已恢复 {counts['restored']}，已有相同文件 {counts['identical']}，冲突 {counts['conflicts']}")
     return 2 if counts["conflicts"] else 0
 
 
@@ -236,7 +249,7 @@ def main():
     keys.add_argument("--key", type=Path, help="使用指定的本地 recovery.key")
     keys.add_argument("--key-version", help="选择指定的托管密钥版本")
     args = parser.parse_args()
-    counts = restore(args.vault, args.pack, args.to or rotate.BASE, args.key, args.key_version)
+    counts = restore(args.vault, args.pack, args.to, args.key, args.key_version)
     return 2 if counts["conflicts"] else 0
 
 
