@@ -2,6 +2,7 @@
 """Archive QQ and WeChat attachments in independently recoverable encrypted batches."""
 import argparse
 import contextlib
+from decimal import Decimal
 import datetime
 import fcntl
 import gzip
@@ -136,7 +137,9 @@ def pack(batch):
                         if signature(st) != sig or not stat.S_ISREG(st.st_mode):
                             continue
                         item = tarfile.TarInfo(rel)
-                        item.size, item.mode, item.mtime = st.st_size, 0o600, int(st.st_mtime)
+                        item.size, item.mode = st.st_size, stat.S_IMODE(st.st_mode) & 0o777
+                        item.mtime = st.st_mtime_ns // 10**9
+                        item.pax_headers["mtime"] = format(Decimal(st.st_mtime_ns).scaleb(-9), "f")
                         reader = HashReader(src)
                         tar.addfile(item, reader)
                         if signature(os.fstat(fd)) != sig:

@@ -85,7 +85,7 @@ def install():
             old = plistlib.load(src)
             if str(script) not in old.get("ProgramArguments", []) and old.get("AssociatedBundleIdentifiers") != [DEFAULT_LABEL]:
                 sys.exit(f"同名服务指向其他程序，请检查 {plist}")
-    for name in ("recovery.py", "rotate.py", "authorize.command", "backup-key.command"):
+    for name in ("recovery.py", "rotate.py", "restore.py", "restore.command", "authorize.command", "backup-key.command"):
         write_file(STATE / name, (source / name).read_bytes(), 0o700)
     subprocess.run(["/usr/bin/python3", "-B", script, "init"], check=True)
     write_file(STATE / "service-label", (label + "\n").encode(), 0o600)

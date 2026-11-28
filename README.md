@@ -78,7 +78,28 @@ ARCHIVE_ID="替换为对应目录的16位编号"
 
 如已从独立备份取回口令，可直接用 `gpg --output "$KEY" --decrypt "$HOME/Downloads/recovery-key-实际文件名.gpg"` 并在 GnuPG 的提示中输入。解密成功后，在下面的附件恢复命令中沿用这个 `KEY`。
 
-## 恢复一个云端包
+## 恢复到微信、QQ 的原路径
+
+适用于使用上述目录布局的 macOS 微信和 QQ。每位用户授权自己的百度账号；从新电脑恢复时，选取**原电脑的云端归档目录**。恢复程序按归档内保存的应用、聊天账号子目录和文件名重建路径。旧版应用使用的其他目录布局以及 Windows、手机端不在当前支持范围。
+
+安装后，可直接双击安装目录中的 **restore.command**，从当前百度账号的归档中选择一个，再选择原位置或下载目录。也可以在终端使用下面的命令。
+
+先下载到一个单独目录检查，或退出微信和 QQ 后选择原位置恢复。将示例中的目录名换成网盘「我的应用数据/bdpan」里的实际目录名：
+
+```sh
+STATE="$HOME/Library/Application Support/ChatMediaArchive"
+VAULT="ChatMediaArchive-替换为原归档编号"
+# 保留原目录结构，恢复到单独目录
+/usr/bin/python3 "$STATE/restore.py" --vault "$VAULT" --all --to "$HOME/Downloads/chat-restored"
+# 补回当前 macOS 用户 ~/Library/Containers 里的缺失附件
+/usr/bin/python3 "$STATE/restore.py" --vault "$VAULT" --all --original
+```
+
+可用 `--pack chat-实际包名.tar.gz.gpg` 代替 `--all`。已开启口令托管的归档可直接从网盘恢复；其他归档加 `--key "/恢复密钥的路径/recovery.key"`。每次只下载、认证并处理一个包。全部恢复时按包的云端创建时间从新到旧处理；同一路径有多个历史版本时可用单包恢复到单独目录查看。相同文件跳过，内容不同的同名文件保留并报告（退出码 2）。中断后可重复执行。
+
+恢复范围是普通附件文件的**相对路径、文件名、内容**。新生成的包还保存普通 Unix 权限位和纳秒修改时间；旧包使用创建时记录的 0600 权限及秒级修改时间。文件夹属性、ACL、扩展属性、聊天数据库及应用登录状态不在归档内。在新安装的客户端显示历史会话还需要对应的聊天记录。
+
+## 手动解开单个包
 
 从百度网盘将指定的 `.tar.gz.gpg` 包下载到本机。以下命令把内容恢复到一个新建的独立目录。将 PACKAGE 换成下载文件的实际路径。可以用 `sqlite3` 打开本机的 `index.sqlite`，在 `files` 表中按附件路径 `path` 查对应包名 `pack`。每个包也可以独立解密并列出内容。
 
