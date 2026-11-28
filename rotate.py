@@ -136,6 +136,10 @@ def drive(*args):
         reply = json.loads(result.stdout)
     except ValueError:
         raise RuntimeError(f"bdpan {args[0]} 返回无效响应，退出码 {result.returncode}") from None
+    if isinstance(reply, list) and args[0] == "ls" and not result.returncode:
+        return reply
+    if not isinstance(reply, dict):
+        raise RuntimeError(f"bdpan {args[0]} 返回意外的 JSON 格式，退出码 {result.returncode}")
     if result.returncode or reply.get("code", 0) != 0:
         data = reply.get("data") or {}
         status = data.get("status") if isinstance(data, dict) else None

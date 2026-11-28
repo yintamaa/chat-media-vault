@@ -13,6 +13,16 @@ import rotate
 
 
 class RoundTrip(unittest.TestCase):
+    def test_listing_returns_a_json_array(self):
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = b"[]"
+            run.return_value.returncode = 0
+            self.assertEqual(rotate.drive("ls", "--limit", "1"), [])
+            run.return_value.returncode = 1
+            with self.assertRaises(RuntimeError):
+                rotate.drive("ls")
+
+
     def test_retry_restore_and_rotation(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             tmp = Path(tmp).resolve()
