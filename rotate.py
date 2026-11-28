@@ -442,7 +442,7 @@ def verify(job, remote, db):
 
 
 def finish(db, remote):
-    """Upload and verify every queued pack in turn, such as packs left by an interrupted run."""
+    """Upload and verify every queued pack in turn on the calling thread."""
     for item in queued():
         verify(upload(item, remote), remote, db)
 
@@ -454,28 +454,43 @@ def connect():
 DONE = object()
 
 
+def concurrent_verify_setting():
+    """Current dashboard switch; read before each pack so a change applies mid-run."""
+    try:
+        value = json.loads((STATE / "config.json").read_text()).get("concurrent_verify", False)
+    except (OSError, ValueError, AttributeError):
+        return False
+    return value is True
+
+
 class Pipeline:
     """Upload queued packs on a worker thread while the caller packs the next one.
 
-    With concurrent_verify, a second thread reads back and checks each uploaded pack
-    while the next one uploads. Either way a pack reaches the index only after its
-    read-back check passes, and a failure stops the run with unfinished packs left
-    in the queue for the next run.
+    With concurrent verification, a second thread reads back and checks each uploaded
+    pack while the next one uploads. Either way a pack reaches the index only after its
+    read-back check passes, and a failure stops the run with unfinished packs left in
+    the queue for the next run.
+
+    concurrent_verify=None follows config.json pack by pack, so the dashboard switch
+    takes effect without restarting the run.
     """
 
-    def __init__(self, remote, concurrent_verify=False):
+    def __init__(self, remote, concurrent_verify=None):
         self.remote = remote
+        self.concurrent = concurrent_verify
         self.ready = queue.Queue(maxsize=1)
-        self.uploaded = queue.Queue(maxsize=1) if concurrent_verify else None
+        self.uploaded = queue.Queue(maxsize=1)
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.error = None
         self.inflight = 0
-        self.threads = [threading.Thread(target=self._uploader, name="upload", daemon=True)]
-        if concurrent_verify:
-            self.threads.append(threading.Thread(target=self._verifier, name="verify", daemon=True))
+        self.threads = [threading.Thread(target=self._uploader, name="upload", daemon=True),
+                        threading.Thread(target=self._verifier, name="verify", daemon=True)]
         for thread in self.threads:
             thread.start()
+
+    def _concurrent(self):
+        return concurrent_verify_setting() if self.concurrent is None else self.concurrent
 
     def reserved(self):
         """Disk space promised to read-back downloads of packs not yet verified."""
@@ -540,32 +555,35 @@ class Pipeline:
         return DONE
 
     def _verified(self, job, db):
-        verify(job, self.remote, db)
-        with self.lock:
-            self.inflight -= job["size"]
+        try:
+            verify(job, self.remote, db)
+            with self.lock:
+                self.inflight -= job["size"]
+        finally:
+            job["done"].set()
 
     def _uploader(self):
-        db = None
+        # Every pack is verified by the one verifier thread, in upload order. In serial mode the
+        # uploader waits for that check before the next upload, so turning the switch off never
+        # leaves two read-backs running at once.
         try:
             while True:
                 item = self._get(self.ready)
                 if item is DONE:
                     break
                 job = upload(item, self.remote)
-                if self.uploaded is not None:
-                    track(job["name"], "uploaded")  # done uploading, waiting for the verifier
-                    if not self._put(self.uploaded, job):
-                        break
-                else:
-                    db = db or connect()
-                    self._verified(job, db)
+                job["done"] = threading.Event()
+                track(job["name"], "uploaded")  # done uploading, waiting for the verifier
+                if not self._put(self.uploaded, job):
+                    break
+                if not self._concurrent():
+                    while not job["done"].wait(0.5):
+                        if self.stop.is_set():
+                            return
         except BaseException as exc:
             self._fail(exc)
         finally:
-            if db is not None:
-                db.close()
-            if self.uploaded is not None:
-                self._put(self.uploaded, DONE)
+            self._put(self.uploaded, DONE)
 
     def _verifier(self):
         db = None
@@ -653,7 +671,15 @@ def rotate(db, force):
         if WSL:
             raise RuntimeError(f"未能读取 QQ 或微信附件目录。请确认本机存在附件，或在 {STATE / 'windows.json'} 中修改数据目录。")
         raise RuntimeError("未能读取 QQ 或微信附件目录。请在 macOS 的其他应用数据访问提示中允许 Chat Media Vault，并确认本机存在附件。")
-    finish(db, remote)
+    # Finish packs left by an interrupted run before scanning, so none of their files is packed twice.
+    leftovers = Pipeline(remote)
+    try:
+        for item in queued():
+            leftovers.submit(item)
+        leftovers.close()
+    except BaseException:
+        leftovers.abort()
+        raise
     # A counting pass gives the dashboard totals and an ETA; the second pass keeps memory to one batch.
     report(phase="scanning")
     totals = dict(files=0, bytes=0, pending_files=0, pending_bytes=0)
@@ -666,7 +692,7 @@ def rotate(db, force):
     # A pack resumed before the scan is already excluded from pending; record the baseline.
     run = load_status().get("run") or {}
     report(scan=dict(totals, at=time.time(), run_files=run.get("files", 0), run_bytes=run.get("bytes", 0)))
-    pipeline = Pipeline(remote, concurrent_verify)
+    pipeline = Pipeline(remote)
     try:
         batch, size, deferred = [], 0, 0
 

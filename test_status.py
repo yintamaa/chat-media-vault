@@ -140,13 +140,15 @@ class DashboardTest(unittest.TestCase):
         self.server.server_close()
         self.tmp.cleanup()
 
-    def request(self, method, path, host=None, headers=None):
+    def request(self, method, path, host=None, headers=None, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         conn.putrequest(method, path, skip_host=True)
         conn.putheader("Host", host or f"127.0.0.1:{self.port}")
         for k, v in (headers or {}).items():
             conn.putheader(k, v)
-        conn.endheaders()
+        if body is not None:
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
         res = conn.getresponse()
         body = res.read()
         conn.close()
@@ -170,6 +172,48 @@ class DashboardTest(unittest.TestCase):
         code, body = self.request("GET", "/", host=f"evil.example:{self.port}")
         self.assertEqual(code, 403)
         self.assertNotIn(self.token.encode(), body)
+
+    def test_settings_switch(self):
+        auth = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json"}
+        config = self.state / "config.json"
+        before = json.loads(config.read_text())
+        code, _ = self.request("POST", "/api/settings", body=b'{"concurrent_verify": true}')
+        self.assertEqual(code, 401)
+        for bad in (b'{"concurrent_verify": "yes"}', b'{"local_retention_days": 7}', b'[]', b'{}', b'not json'):
+            code, _ = self.request("POST", "/api/settings", headers=auth, body=bad)
+            self.assertEqual(code, 400, bad)
+        self.assertEqual(json.loads(config.read_text()), before)
+        code, body = self.request("POST", "/api/settings", headers=auth, body=b'{"concurrent_verify": true}')
+        self.assertEqual((code, json.loads(body)), (200, {"concurrent_verify": True}))
+        saved = json.loads(config.read_text())
+        self.assertEqual(saved, dict(before, concurrent_verify=True))
+        self.assertEqual(oct(config.stat().st_mode & 0o777), "0o600")
+        code, body = self.request("GET", "/api/status")
+        self.assertTrue(json.loads(body)["settings"]["concurrent_verify"])
+
+    def test_settings_save_keeps_a_concurrent_manual_edit(self):
+        config = self.state / "config.json"
+        real_fsync = os.fsync
+        edited = []
+
+        def edit_during_save(fd):
+            real_fsync(fd)
+            if not edited:
+                edited.append(True)
+                manual = json.loads(config.read_text())
+                config.write_text(json.dumps(dict(manual, local_retention_days=90)))
+
+        with patch("os.fsync", side_effect=edit_during_save):
+            saved = dashboard.update_config(self.state, {"concurrent_verify": True})
+        self.assertEqual((saved["local_retention_days"], saved["concurrent_verify"]), (90, True))
+        self.assertEqual(json.loads(config.read_text()), saved)
+
+    def test_settings_reject_a_non_object_config(self):
+        (self.state / "config.json").write_text("[]")
+        auth = {"Authorization": "Bearer " + self.token}
+        code, body = self.request("POST", "/api/settings", headers=auth, body=b'{"concurrent_verify": true}')
+        self.assertEqual(code, 500)
+        self.assertIn("JSON", json.loads(body)["error"])
 
     def test_invalid_token_file_is_rejected(self):
         (self.state / "dashboard-token").write_text("")

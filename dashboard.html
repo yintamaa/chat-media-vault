@@ -189,6 +189,19 @@ dd { margin: 0; }
 .err { font-size: 13px; color: var(--ink-2); border-left: 2px solid var(--line); padding: 2px 0 2px 10px; margin-bottom: 8px; word-break: break-word; }
 .err.latest { border-color: var(--critical); color: var(--ink); }
 .ok { color: var(--good-ink); }
+.setting { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.setting b { display: block; font-weight: 600; }
+.setting .help { display: block; color: var(--ink-3); font-size: 13px; margin-top: 2px; }
+.switch { position: relative; flex: none; width: 42px; height: 24px; }
+.switch input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; margin: 0; cursor: pointer; z-index: 1; }
+.switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); transition: background 0.15s; }
+.switch span::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25); transition: transform 0.15s; }
+.switch input:checked + span { background: var(--accent); border-color: var(--accent); }
+.switch input:checked + span::after { transform: translateX(18px); }
+.switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch input:disabled { cursor: default; }
+.switch input:disabled + span { opacity: 0.5; }
+@media (prefers-reduced-motion: reduce) { .switch span, .switch span::after { transition: none; } }
 
 footer { margin-top: 22px; color: var(--ink-3); font-size: 13px; display: flex; gap: 8px 20px; flex-wrap: wrap; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; background: var(--surface-2); padding: 1px 6px; border-radius: 5px; color: var(--ink-2); }
@@ -268,13 +281,17 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 
   <div class="grid row-even" style="margin-top:16px">
     <section class="card" aria-labelledby="sched-title">
-      <h2 id="sched-title">计划</h2>
+      <h2 id="sched-title">计划与设置</h2>
       <dl>
         <dt>上次完成</dt><dd id="s-last">—</dd>
         <dt>下次运行</dt><dd id="s-next">—</dd>
         <dt>本机保留</dt><dd id="s-keep">—</dd>
         <dt>状态更新</dt><dd id="s-updated">—</dd>
       </dl>
+      <div class="setting">
+        <label for="cv"><b>边传边校验</b><span class="help" id="cv-help">上传下一个包的同时，回读校验上一个包。切换后从下一个包起生效。</span></label>
+        <span class="switch"><input type="checkbox" id="cv" role="switch" aria-describedby="cv-help"><span aria-hidden="true"></span></span>
+      </div>
     </section>
     <section class="card" aria-labelledby="err-title">
       <h2 id="err-title">最近错误</h2>
@@ -336,7 +353,7 @@ function when(t) {
 }
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
-function render(s) {
+function render(s, version) {
   last = s;
   const w = s.worker, p = s.progress, sp = s.speed;
   const pill = $("state");
@@ -380,6 +397,7 @@ function render(s) {
 
   renderChart(s.recent_packs || []);
 
+  if (!savingSetting && s.settings && version === settingsVersion) $("cv").checked = !!s.settings.concurrent_verify;
   const sc = s.schedule;
   $("s-last").textContent = when(sc.last_completed_at);
   $("s-next").textContent = w.state === "running" ? "本轮进行中" : sc.next_due_at ? "约 " + when(sc.next_due_at) : "下一次每小时检查时";
@@ -544,9 +562,35 @@ function toast(msg) {
   toast.timer = setTimeout(() => { t.style.display = "none"; }, 3200);
 }
 if (!TOKEN) {
-  $("run").disabled = true;
-  $("run").title = "从 dashboard.command 打开看板后可用";
+  for (const id of ["run", "cv"]) {
+    $(id).disabled = true;
+    $(id).title = "从 dashboard.command 打开看板后可用";
+  }
 }
+let savingSetting = false;
+let settingsVersion = 0;  // bumped on each save; polls that began earlier must not restore the old value
+$("cv").addEventListener("change", async () => {
+  const want = $("cv").checked;
+  savingSetting = true;
+  $("cv").disabled = true;
+  try {
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + TOKEN, "Content-Type": "application/json" },
+      body: JSON.stringify({ concurrent_verify: want }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || "保存失败");
+    settingsVersion++;
+    toast(want ? "已开启边传边校验，从下一个包起生效" : "已关闭边传边校验，从下一个包起生效");
+  } catch (e) {
+    $("cv").checked = !want;
+    toast(e.message === "Failed to fetch" ? "看板服务未响应" : e.message);
+  } finally {
+    savingSetting = false;
+    $("cv").disabled = !TOKEN;
+  }
+});
 $("run").addEventListener("click", async () => {
   $("run").disabled = true;
   try {
@@ -562,10 +606,11 @@ $("run").addEventListener("click", async () => {
 });
 
 async function refresh() {
+  const version = settingsVersion;
   try {
     const res = await fetch("/api/status", { cache: "no-store" });
     if (!res.ok) throw new Error(res.status);
-    render(await res.json());
+    render(await res.json(), version);
   } catch (e) {
     $("refreshed").textContent = "无法连接看板服务";
   }

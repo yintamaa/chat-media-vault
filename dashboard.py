@@ -43,6 +43,39 @@ def api_token(state):
     return token
 
 
+# Settings the dashboard may change, with their validators.
+SETTINGS = {"concurrent_verify": lambda v: type(v) is bool}
+
+
+def update_config(state, changes, attempts=3):
+    """Apply validated settings to config.json atomically, keeping every other key.
+
+    If the file changes while the new copy is written, for example by a manual edit,
+    the update starts again from the newer content instead of overwriting it.
+    """
+    path = state / "config.json"
+    for _ in range(attempts):
+        original = path.read_bytes()
+        config = json.loads(original)
+        if not isinstance(config, dict):
+            raise ValueError("config.json 应为 JSON 对象")
+        config.update(changes)
+        fd, staged = tempfile.mkstemp(dir=state, prefix=".config-")
+        try:
+            with os.fdopen(fd, "w") as out:
+                json.dump(config, out, indent=2)
+                out.flush()
+                os.fsync(out.fileno())
+            if path.read_bytes() != original:
+                continue
+            os.replace(staged, path)
+            return config
+        finally:
+            if os.path.exists(staged):
+                os.unlink(staged)
+    raise ValueError("config.json 正在被修改，请稍后重试")
+
+
 def start_worker(state):
     label = (state / "service-label").read_text().strip()
     if rotate.WSL:
@@ -98,12 +131,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed_host():
             return
-        if self.path != "/api/run":
+        if self.path not in ("/api/run", "/api/settings"):
             self.send(HTTPStatus.NOT_FOUND, dict(error="not found"))
             return
         supplied = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
         if not self.token or not secrets.compare_digest(supplied, self.token):
             self.send(HTTPStatus.UNAUTHORIZED, dict(error="invalid token"))
+            return
+        if self.path == "/api/settings":
+            self.change_settings()
             return
         try:
             start_worker(self.state)
@@ -111,6 +147,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send(HTTPStatus.BAD_GATEWAY, dict(error=f"未能启动归档任务：{exc}"))
             return
         self.send(HTTPStatus.ACCEPTED, dict(ok=True))
+
+    def change_settings(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4096:
+                raise ValueError
+            changes = json.loads(self.rfile.read(length))
+            if not isinstance(changes, dict) or not changes or \
+                    any(key not in SETTINGS or not SETTINGS[key](value) for key, value in changes.items()):
+                raise ValueError
+        except ValueError:
+            self.send(HTTPStatus.BAD_REQUEST, dict(error="只能修改 concurrent_verify，取值为 true 或 false"))
+            return
+        try:
+            config = update_config(self.state, changes)
+        except (OSError, ValueError) as exc:
+            self.send(HTTPStatus.INTERNAL_SERVER_ERROR, dict(error=f"未能保存设置：{exc}"))
+            return
+        self.send(HTTPStatus.OK, {key: config[key] for key in SETTINGS if key in config})
 
 
 def make_server(state, port):

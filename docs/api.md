@@ -28,8 +28,13 @@
 
 状态只包含数量、大小、耗时和包名，不含密钥、口令或附件路径；错误信息中的路径会替换为「‹路径›」。同一台电脑上的其他账户也能读取状态。
 
-## 触发运行
+`settings` 字段给出当前设置，目前只有 `concurrent_verify`。
 
-`POST /api/run`，请求头带 `Authorization: Bearer <令牌>`。令牌位于安装目录的 `dashboard-token`，仅当前用户可读。由 `dashboard.command` 打开的页面会自动带上令牌；直接输入地址打开的页面只能查看。
+## 控制接口
+
+两个接口的请求头都需带 `Authorization: Bearer <令牌>`。令牌位于安装目录的 `dashboard-token`，仅当前用户可读。由 `dashboard.command` 打开的页面会自动带上令牌；直接输入地址打开的页面只能查看。
+
+- `POST /api/run`：请求立即运行。
+- `POST /api/settings`：请求体为 JSON，如 `{"concurrent_verify": true}`，写入 `config.json`，从下一个包起生效。只接受 `concurrent_verify`，取值为 `true` 或 `false`。
 
 服务只监听本机，拒绝 Host 不是 `127.0.0.1` 或 `localhost` 的请求，也不提供跨域访问。网页前端请通过自己的本地后端或 `rotate.py status` 接入。

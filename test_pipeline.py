@@ -17,8 +17,9 @@ import rotate
 class Cloud:
     """In-memory stand-in for bdpan that records when each transfer ran."""
 
-    def __init__(self, root, delay=0.0, fail_upload=None, hold=0.0):
+    def __init__(self, root, delay=0.0, fail_upload=None, hold=0.0, on_download=None):
         self.root, self.delay, self.fail_upload, self.hold = root, delay, fail_upload, hold
+        self.on_download = on_download
         self.spans = []
         self.uploads = 0
         self.lock = threading.Lock()
@@ -39,6 +40,8 @@ class Cloud:
             time.sleep(self.delay)
             shutil.copy(args[0], self.root / Path(args[1]).name)
         elif command == "download":
+            if self.on_download:
+                self.on_download()
             # Hold the read-back open until another upload starts (bounded), so overlap
             # depends on the pipeline design rather than on how fast packing runs.
             with self.lock:
@@ -166,6 +169,38 @@ class PipelineTest(unittest.TestCase):
             worker.start()
             worker.join(10)
             self.assertEqual(finished, [True], "pipeline hung or swallowed the verifier error")
+
+    def test_turning_the_switch_off_stops_overlap_from_the_next_pack(self):
+        switched = []
+
+        def turn_off():
+            if not switched:
+                config = json.loads((self.state / "config.json").read_text())
+                (self.state / "config.json").write_text(json.dumps(dict(config, concurrent_verify=False)))
+                switched.append(time.monotonic())
+
+        cloud = Cloud(self.tmp / "cloud", delay=0.05, hold=0.3, on_download=turn_off)
+        self.run_rotation(cloud, True)
+        self.assertEqual(self.index(), (8, 4))
+        downloads = [s for s in cloud.spans if s[0] == "download"]
+        late_uploads = [s for s in cloud.spans if s[0] == "upload" and s[1] > downloads[0][2]]
+        # Once the first read-back has finished, no upload may run beside a read-back.
+        for up in late_uploads:
+            for down in downloads:
+                self.assertFalse(up[1] < down[2] and down[1] < up[2], (up, down))
+        self.assertTrue(late_uploads)
+
+    def test_switch_is_read_live_from_config(self):
+        pipeline = rotate.Pipeline("/remote")
+        self.addCleanup(pipeline.close)
+        config = self.state / "config.json"
+        base = json.loads(config.read_text())
+        self.assertFalse(pipeline._concurrent())
+        config.write_text(json.dumps(dict(base, concurrent_verify=True)))
+        self.assertTrue(pipeline._concurrent())
+        config.write_text("{broken")
+        self.assertFalse(pipeline._concurrent())
+        config.write_text(json.dumps(base))
 
     def test_legacy_pending_slot_joins_the_queue(self):
         legacy = self.state / "pending"

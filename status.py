@@ -181,6 +181,7 @@ def build(state, config=None):
         run=run,
         cloud=cloud,
         recent_packs=packs,
+        settings=dict(concurrent_verify=config.get("concurrent_verify") is True),
         schedule=dict(last_completed_at=completed,
                       next_due_at=completed + WEEK if completed else None,
                       local_retention_days=config.get("local_retention_days")),
