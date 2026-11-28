@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import _testenv  # noqa: F401  (must precede project imports)
 import dashboard
 import status
 
@@ -83,6 +84,12 @@ class StatusTest(unittest.TestCase):
             with worker_lock(state):
                 s = status.build(state)
             self.assertEqual(s["speed"], dict(bytes_per_second=None, eta_seconds=None, window_packs=0))
+
+    def test_resumed_pack_speed_ignores_downtime(self):
+        now = time.time()
+        pack = dict(bytes=60_000_000, started_at=now - 86400, finished_at=now, run_started_at=now - 60)
+        rate, samples = status.speed([pack], now - 60)
+        self.assertEqual((round(rate), samples), (1_000_000, 1))
 
     def test_paths_are_redacted_and_media_table_may_be_missing(self):
         with tempfile.TemporaryDirectory() as tmp:

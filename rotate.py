@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import secrets
 import shutil
 import sqlite3
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 
@@ -125,23 +127,54 @@ def candidates():
 RECENT_PACKS = 30
 
 
+# Stages a pack moves through; the first one with an active pack is shown as the worker phase.
+STAGES = ("uploading", "verifying", "packing", "uploaded", "ready")
+_status_lock = threading.RLock()
+
+
 def load_status():
     return status.load_worker(STATE)
 
 
+def update_status(change):
+    """Apply change() to status.json. Status is best effort and never stops archiving."""
+    with _status_lock:
+        data = load_status()
+        change(data)
+        data.update(updated_at=time.time(), pid=os.getpid())
+        staged = STATE / f".status-{os.getpid()}.json"
+        try:
+            staged.write_text(json.dumps(data, ensure_ascii=False))
+            os.replace(staged, STATE / "status.json")
+        except OSError:
+            with contextlib.suppress(OSError):
+                staged.unlink()
+
+
 def report(**fields):
-    """Record worker progress for the dashboard. Status is best effort and never stops archiving."""
     if "phase" in fields:
         fields["phase_started_at"] = time.time()
-    data = load_status()
-    data.update(fields, updated_at=time.time(), pid=os.getpid())
-    staged = STATE / f".status-{os.getpid()}.json"
-    try:
-        staged.write_text(json.dumps(data, ensure_ascii=False))
-        os.replace(staged, STATE / "status.json")
-    except OSError:
-        with contextlib.suppress(OSError):
-            staged.unlink()
+    update_status(lambda data: data.update(fields))
+
+
+def track(pack_name, stage, **info):
+    """Move one pack to a stage, or drop it from the activity list when stage is None."""
+    def change(data):
+        acts = data.get("activities") or {}
+        if stage is None:
+            acts.pop(pack_name, None)
+        else:
+            act = acts.setdefault(pack_name, dict(name=pack_name))
+            act.update(info, stage=stage, stage_started_at=time.time())
+        data["activities"] = acts
+        for candidate in STAGES:
+            hits = [a for a in acts.values() if a["stage"] == candidate]
+            if hits:
+                first = min(hits, key=lambda a: a["stage_started_at"])
+                data.update(phase=candidate, phase_started_at=first["stage_started_at"], current=first)
+                return
+        data["current"] = None
+    update_status(change)
 
 
 def gpg():
@@ -168,16 +201,29 @@ class HashReader:
         return chunk
 
 
+def queue_dir():
+    """Packs waiting for upload or verification, oldest first by directory name."""
+    folder = STATE / "queue"
+    folder.mkdir(exist_ok=True)
+    legacy = STATE / "pending"  # the single slot used by earlier versions
+    if legacy.exists():
+        legacy.rename(folder / "0-legacy")
+    return folder
+
+
+def queued():
+    return sorted(p for p in queue_dir().iterdir() if (p / "manifest.json").exists())
+
+
 def pack(batch):
-    """Pack the batch and return how many files were locked by another program."""
+    """Encrypt the batch into a queued pack. Return (pack folder or None, files locked by another program)."""
     locked = 0
     started = time.time()
-    report(phase="packing", current=dict(files=len(batch), bytes=sum(sig[2] for _, sig in batch),
-                                         started_at=started))
+    filename = f"chat-{uuid.uuid4().hex}.tar.gz.gpg"
+    track(filename, "packing", files=len(batch), bytes=sum(sig[2] for _, sig in batch), started_at=started)
     with tempfile.TemporaryDirectory(dir=STATE, prefix="build-") as tmp:
-        work = Path(tmp) / "pending"
+        work = Path(tmp) / "item"
         work.mkdir()
-        filename = f"chat-{uuid.uuid4().hex}.tar.gz.gpg"
         rows = []
         cmd = gpg() + ["--cipher-algo", "AES256", "--compress-algo", "none",
                        "--output", str(work / filename), "--symmetric"]
@@ -211,12 +257,16 @@ def pack(batch):
                         rows.append([rel, sig, reader.digest.hexdigest()])
             if proc.wait():
                 raise RuntimeError("加密失败")
-        if rows:
-            (work / "manifest.json").write_text(json.dumps([filename, rows], ensure_ascii=False))
-            work.rename(STATE / "pending")
-            report(current=dict(name=filename, files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows),
-                                started_at=started, pack_seconds=round(time.time() - started, 1)))
-    return locked
+        if not rows:
+            track(filename, None)
+            return None, locked
+        (work / "manifest.json").write_text(json.dumps([filename, rows], ensure_ascii=False))
+        timing = dict(started_at=started, pack_seconds=round(time.time() - started, 1))
+        (work / "timing.json").write_text(json.dumps(timing))
+        item = queue_dir() / f"{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
+        work.rename(item)
+    track(filename, "ready", files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows), **timing)
+    return item, locked
 
 
 def drive(*args):
@@ -292,24 +342,29 @@ def download(remote, name, directory, digest):
     return package
 
 
-def finish(db, remote):
-    work = STATE / "pending"
-    if not work.exists():
-        return
-    name, rows = json.loads((work / "manifest.json").read_text())
-    current = load_status().get("current") or {}
-    if current.get("name") != name:
-        # A pack left over from an interrupted run has no packing time.
-        current = dict(name=name, files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows))
-    with (work / name).open("rb") as src:
+def upload(item, remote):
+    name, rows = json.loads((item / "manifest.json").read_text())
+    try:
+        timing = json.loads((item / "timing.json").read_text())
+    except (OSError, ValueError):
+        timing = {}  # packs from earlier versions have no packing time
+    with (item / name).open("rb") as src:
         digest = copy_hash(src)
-    uploaded = time.time()
-    current.setdefault("started_at", uploaded)
-    report(phase="uploading", current=current)
-    drive("upload", str(work / name), remote + "/" + name)
-    verified = time.time()
-    current["upload_seconds"] = round(verified - uploaded, 1)
-    report(phase="verifying", current=current)
+    began = time.time()
+    job = dict(item=item, name=name, rows=rows, digest=digest, size=(item / name).stat().st_size,
+               entry=dict(name=name, files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows),
+                          started_at=timing.get("started_at", began), pack_seconds=timing.get("pack_seconds")))
+    track(name, "uploading", **job["entry"])
+    drive("upload", str(item / name), remote + "/" + name)
+    job["entry"]["upload_seconds"] = round(time.time() - began, 1)
+    return job
+
+
+def verify(job, remote, db):
+    """Read the pack back and index its files. Only verified packs reach the index."""
+    name, rows, digest = job["name"], job["rows"], job["digest"]
+    began = time.time()
+    track(name, "verifying", **job["entry"])
     with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
         package = download(remote, name, Path(tmp), digest)
         check_contents(package, rows)
@@ -317,17 +372,162 @@ def finish(db, remote):
         db.executemany("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)",
                        [(rel, json.dumps(sig), sha, name, digest) for rel, sig, sha in rows])
     retired = STATE / ("done-" + uuid.uuid4().hex)
-    work.rename(retired)
+    job["item"].rename(retired)
     shutil.rmtree(retired)
     finished = time.time()
-    data = load_status()
-    entry = dict(current, verify_seconds=round(finished - verified, 1), finished_at=finished,
-                 run_started_at=data.get("run_started_at"))
-    run = data.get("run") or {}
-    run.update(packs=run.get("packs", 0) + 1, files=run.get("files", 0) + len(rows),
-               bytes=run.get("bytes", 0) + entry["bytes"])
-    report(current=None, run=run, recent_packs=((data.get("recent_packs") or []) + [entry])[-RECENT_PACKS:])
+
+    def change(data):
+        entry = dict(job["entry"], verify_seconds=round(finished - began, 1), finished_at=finished,
+                     run_started_at=data.get("run_started_at"))
+        run = data.get("run") or {}
+        run.update(packs=run.get("packs", 0) + 1, files=run.get("files", 0) + len(rows),
+                   bytes=run.get("bytes", 0) + entry["bytes"])
+        data.update(run=run, recent_packs=((data.get("recent_packs") or []) + [entry])[-RECENT_PACKS:])
+    update_status(change)
+    track(name, None)
     print(f"已从网盘取回并校验 {len(rows)} 个附件，归档 {name}", flush=True)
+
+
+def finish(db, remote):
+    """Upload and verify every queued pack in turn, such as packs left by an interrupted run."""
+    for item in queued():
+        verify(upload(item, remote), remote, db)
+
+
+def connect():
+    return sqlite3.connect(STATE / "index.sqlite", timeout=60)
+
+
+DONE = object()
+
+
+class Pipeline:
+    """Upload queued packs on a worker thread while the caller packs the next one.
+
+    With concurrent_verify, a second thread reads back and checks each uploaded pack
+    while the next one uploads. Either way a pack reaches the index only after its
+    read-back check passes, and a failure stops the run with unfinished packs left
+    in the queue for the next run.
+    """
+
+    def __init__(self, remote, concurrent_verify=False):
+        self.remote = remote
+        self.ready = queue.Queue(maxsize=1)
+        self.uploaded = queue.Queue(maxsize=1) if concurrent_verify else None
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.error = None
+        self.inflight = 0
+        self.threads = [threading.Thread(target=self._uploader, name="upload", daemon=True)]
+        if concurrent_verify:
+            self.threads.append(threading.Thread(target=self._verifier, name="verify", daemon=True))
+        for thread in self.threads:
+            thread.start()
+
+    def reserved(self):
+        """Disk space promised to read-back downloads of packs not yet verified."""
+        with self.lock:
+            return self.inflight
+
+    def room_for(self, needed):
+        """Whether needed bytes are free, waiting for packs in flight to release space first."""
+        while True:
+            self.check()
+            reserved = self.reserved()
+            if shutil.disk_usage(STATE).free - reserved >= needed:
+                return True
+            if not reserved:
+                return False
+            self.stop.wait(1)
+
+    def submit(self, item):
+        name = json.loads((item / "manifest.json").read_text())[0]
+        with self.lock:
+            self.inflight += (item / name).stat().st_size
+        self._put(self.ready, item)
+        self.check()
+
+    def close(self):
+        self._put(self.ready, DONE)
+        for thread in self.threads:
+            thread.join()
+        self.check()
+
+    def abort(self):
+        # Let a transfer already under way finish, so its progress is kept and nothing is half done.
+        self.stop.set()
+        for thread in self.threads:
+            thread.join()
+
+    def check(self):
+        if self.error is not None:
+            raise self.error
+
+    def _fail(self, exc):
+        with self.lock:
+            if self.error is None:
+                self.error = exc
+        self.stop.set()
+
+    def _put(self, box, value):
+        while not self.stop.is_set():
+            try:
+                box.put(value, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _get(self, box):
+        while not self.stop.is_set():
+            try:
+                return box.get(timeout=0.5)
+            except queue.Empty:
+                continue
+        return DONE
+
+    def _verified(self, job, db):
+        verify(job, self.remote, db)
+        with self.lock:
+            self.inflight -= job["size"]
+
+    def _uploader(self):
+        db = None
+        try:
+            while True:
+                item = self._get(self.ready)
+                if item is DONE:
+                    break
+                job = upload(item, self.remote)
+                if self.uploaded is not None:
+                    track(job["name"], "uploaded")  # done uploading, waiting for the verifier
+                    if not self._put(self.uploaded, job):
+                        break
+                else:
+                    db = db or connect()
+                    self._verified(job, db)
+        except BaseException as exc:
+            self._fail(exc)
+        finally:
+            if db is not None:
+                db.close()
+            if self.uploaded is not None:
+                self._put(self.uploaded, DONE)
+
+    def _verifier(self):
+        db = None
+        try:
+            db = connect()
+            while True:
+                job = self._get(self.uploaded)
+                if job is DONE:
+                    break
+                self._verified(job, db)
+        except BaseException as exc:
+            self._fail(exc)
+        finally:
+            if db is not None:
+                db.close()
 
 
 def prune(db, remote, days):
@@ -388,8 +588,11 @@ def rotate(db, force):
             report(state="idle", phase="done", current=None)
         return
     remote = "ChatMediaArchive-" + config["archive_id"]
+    concurrent_verify = config.get("concurrent_verify", False)
+    if type(concurrent_verify) is not bool:
+        raise ValueError("concurrent_verify 应为 true 或 false")
     report(state="running", phase="binding", run_started_at=time.time(), current=None, error=None,
-           run=dict(packs=0, files=0, bytes=0, deferred=0), scan=None)
+           activities={}, run=dict(packs=0, files=0, bytes=0, deferred=0), scan=None)
     prepare_remote(db, remote)
     report(phase="key-backup")
     backup_key(db, remote)
@@ -410,23 +613,36 @@ def rotate(db, force):
     # A pack resumed before the scan is already excluded from pending; record the baseline.
     run = load_status().get("run") or {}
     report(scan=dict(totals, at=time.time(), run_files=run.get("files", 0), run_bytes=run.get("bytes", 0)))
-    batch, size, deferred = [], 0, 0
-    for rel, sig in candidates():
-        if archived(db, rel, sig):
-            continue
-        if batch and (size + sig[2] > BATCH or len(batch) >= LIMIT):
-            deferred += pack(batch)
-            finish(db, remote)
-            batch, size = [], 0
-        # A large single attachment gets its own pack if two copies fit on disk.
-        if shutil.disk_usage(STATE).free < 2.2 * (max(BATCH, sig[2]) + MIB) + 512 * MIB:
-            deferred += 1
-            continue
-        batch.append((rel, sig))
-        size += sig[2]
-    if batch:
-        deferred += pack(batch)
-        finish(db, remote)
+    pipeline = Pipeline(remote, concurrent_verify)
+    try:
+        batch, size, deferred = [], 0, 0
+
+        def flush():
+            item, locked = pack(batch)
+            if item is not None:
+                pipeline.submit(item)
+            return locked
+
+        for rel, sig in candidates():
+            pipeline.check()
+            if archived(db, rel, sig):
+                continue
+            if batch and (size + sig[2] > BATCH or len(batch) >= LIMIT):
+                deferred += flush()
+                batch, size = [], 0
+            # A large single attachment gets its own pack if two copies fit on disk,
+            # beside the read-back copies that packs still in flight will download.
+            if not pipeline.room_for(2.2 * (max(BATCH, sig[2]) + MIB) + 512 * MIB):
+                deferred += 1
+                continue
+            batch.append((rel, sig))
+            size += sig[2]
+        if batch:
+            deferred += flush()
+        pipeline.close()
+    except BaseException:
+        pipeline.abort()
+        raise
     if days is not None:
         report(phase="pruning")
         prune(db, remote, days)
@@ -463,7 +679,7 @@ def main():
     if action == "backup-key":
         config = json.loads((STATE / "config.json").read_text())
         remote = "ChatMediaArchive-" + config["archive_id"]
-        with contextlib.closing(sqlite3.connect(STATE / "index.sqlite")) as db:
+        with contextlib.closing(connect()) as db:
             db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
             prepare_remote(db, remote)
             backup_key(db, remote)
@@ -495,12 +711,12 @@ def main():
             for pattern in ("build-*", "verify-*", "done-*"):
                 for tmp in STATE.glob(pattern):
                     shutil.rmtree(tmp)
-            with contextlib.closing(sqlite3.connect(STATE / "index.sqlite")) as db:
+            with contextlib.closing(connect()) as db:
                 db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,digest TEXT)")
                 db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
                 rotate(db, action == "run")
         except BaseException as exc:
-            report(state="failed", current=None,
+            report(state="failed", current=None, activities={},
                    error=dict(at=time.time(), message=str(exc) or type(exc).__name__))
             raise
 

@@ -23,6 +23,8 @@ PHASES = {
     "packing": "打包加密",
     "uploading": "上传",
     "verifying": "回读校验",
+    "uploaded": "等待校验",
+    "ready": "等待上传",
     "pruning": "清理本机原件",
     "done": "本轮完成",
 }
@@ -86,15 +88,26 @@ def index_totals(state):
 
 
 def speed(packs, run_started_at):
-    """Wall-clock throughput over the latest packs of the given run, and the sample count."""
-    window = [p for p in packs if run_started_at and p.get("run_started_at") == run_started_at][-SPEED_WINDOW:]
-    if not window:
+    """Wall-clock throughput over the latest packs of the given run, and the sample count.
+
+    Stages of neighbouring packs overlap, so the rate comes from the spacing of finish
+    times rather than from per-pack durations.
+    """
+    window = [p for p in packs if run_started_at and p.get("run_started_at") == run_started_at]
+    window = window[-(SPEED_WINDOW + 1):]
+    if len(window) >= 2:
+        counted = window[1:]
+        elapsed = window[-1].get("finished_at", 0) - window[0].get("finished_at", 0)
+    elif window:
+        counted = window
+        # A pack resumed from an interrupted run started before this run; ignore the downtime.
+        began = max(window[0].get("started_at") or 0, run_started_at)
+        elapsed = window[0].get("finished_at", 0) - began
+    else:
         return None, 0
-    start = window[0].get("started_at")
-    elapsed = window[-1].get("finished_at", 0) - (start or 0)
-    if not start or elapsed <= 0:
+    if elapsed <= 0:
         return None, 0
-    return sum(p.get("bytes", 0) for p in window) / elapsed, len(window)
+    return sum(p.get("bytes", 0) for p in counted) / elapsed, len(counted)
 
 
 def error_lines(state, limit=5):
@@ -148,6 +161,10 @@ def build(state, config=None):
 
     phase = worker.get("phase")
     current = worker.get("current") if state_name == "running" else None
+    order = {"uploading": 0, "verifying": 1, "packing": 2, "uploaded": 3, "ready": 4}
+    activities = sorted(((worker.get("activities") or {}).values() if state_name == "running" else []),
+                        key=lambda a: (order.get(a.get("stage"), 99), a.get("stage_started_at", 0)))
+    activities = [dict(a, stage_label=PHASES.get(a.get("stage"))) for a in activities]
     error = worker.get("error")
     if error:
         error = dict(error, message=redact(error.get("message", "")))
@@ -160,6 +177,7 @@ def build(state, config=None):
         progress=progress,
         speed=dict(bytes_per_second=rate, eta_seconds=eta, window_packs=samples),
         current=current,
+        activities=activities,
         run=run,
         cloud=cloud,
         recent_packs=packs,

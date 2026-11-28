@@ -140,6 +140,11 @@ button[disabled] { opacity: 0.5; cursor: default; }
 .step.on::before { background: var(--accent); }
 .now-title { font-size: 18px; font-weight: 600; }
 .now-meta { color: var(--ink-2); margin-top: 6px; }
+.also { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 13px; }
+.also .h { color: var(--ink-3); margin-bottom: 4px; }
+.also .row { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; color: var(--ink-2); }
+.also .row b { color: var(--ink); font-weight: 600; }
+.also i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 8px; vertical-align: 0; }
 .muted { color: var(--ink-3); }
 
 /* kpis */
@@ -227,6 +232,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
       </div>
       <div class="now-title" id="now">—</div>
       <div class="now-meta" id="now-meta">&nbsp;</div>
+      <div class="also" id="also" hidden></div>
     </section>
     <section class="card" aria-labelledby="cloud-title">
       <h2 id="cloud-title">网盘与本轮</h2>
@@ -387,17 +393,34 @@ function render(s) {
   $("refreshed").textContent = "刷新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
 }
 
+const STAGE_COLOR = { packing: "var(--s-pack)", uploading: "var(--s-upload)", verifying: "var(--s-verify)", uploaded: "var(--ink-3)", ready: "var(--ink-3)" };
 function renderNow(s) {
   const w = s.worker, cur = s.current;
+  const acts = w.state === "running" ? (s.activities || []) : [];
+  const active = new Set(acts.map(a => a.stage));
   const idx = PHASE_ORDER.indexOf(w.phase);
   document.querySelectorAll("#steps .step").forEach((el, i) => {
-    el.className = "step" + (w.state === "running" && idx >= 0 ? (i < idx ? " done" : i === idx ? " on" : "") : "");
+    let cls = "";
+    if (w.state === "running") {
+      // Packs overlap, so every stage with a pack in it is lit.
+      if (acts.length) cls = active.has(PHASE_ORDER[i]) ? " on" : (i === 0 ? " done" : "");
+      else if (idx >= 0) cls = i < idx ? " done" : i === idx ? " on" : "";
+    }
+    el.className = "step" + cls;
   });
+  const also = $("also");
+  also.hidden = acts.length < 2;
   if (w.state === "running") {
     $("now").textContent = w.phase_label || "运行中";
     const since = w.phase_started_at ? duration(Date.now() / 1000 - w.phase_started_at, true) : "";
     const pack = cur ? `${count(cur.files)} 个附件 · ${bytes(cur.bytes)}` : "";
     $("now-meta").textContent = [pack, since && "本阶段已用 " + since].filter(Boolean).join(" · ") || " ";
+    if (acts.length >= 2) {
+      const now = Date.now() / 1000;
+      also.innerHTML = '<div class="h">同时进行</div>' + acts.slice(1).map(a =>
+        `<div class="row"><span><i style="background:${STAGE_COLOR[a.stage] || "var(--ink-3)"}"></i><b>${esc(a.stage_label || a.stage)}</b> · ${bytes(a.bytes)}</span>` +
+        `<span>${a.stage === "ready" || a.stage === "uploaded" ? "排队中" : "已用 " + duration(now - a.stage_started_at, true)}</span></div>`).join("");
+    }
   } else if (w.state === "failed") {
     $("now").textContent = "上次运行未完成";
     $("now-meta").textContent = "将在下一次每小时检查时重试";

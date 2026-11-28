@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import _testenv  # noqa: F401  (must precede project imports)
 import recovery
 import rotate
 

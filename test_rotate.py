@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import _testenv  # noqa: F401  (must precede project imports)
 import rotate
 
 
@@ -46,8 +47,9 @@ class RoundTrip(unittest.TestCase):
             with patch.object(time, "time", return_value=stale):
                 rows = list(rotate.candidates())
             self.assertEqual(len(rows), 2)
-            rotate.pack(rows)
-            package, entries = json.loads((state / "pending/manifest.json").read_text())
+            item, locked = rotate.pack(rows)
+            self.assertEqual(locked, 0)
+            package, entries = json.loads((item / "manifest.json").read_text())
 
             def cloud(command, *args):
                 if command == "upload":
@@ -62,7 +64,7 @@ class RoundTrip(unittest.TestCase):
             with patch.object(rotate, "drive", side_effect=OSError("offline")):
                 with self.assertRaises(OSError):
                     rotate.finish(db, "/remote")
-            self.assertTrue((state / "pending" / package).exists())
+            self.assertTrue((item / package).exists())
             with patch.object(rotate, "drive", side_effect=cloud):
                 rotate.finish(db, "/remote")
                 self.assertEqual(db.execute("SELECT count(*) FROM files").fetchone()[0], 2)

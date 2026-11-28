@@ -8,6 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import _testenv  # noqa: F401  (must precede project imports)
 import install
 import recovery
 import restore
@@ -124,8 +125,8 @@ class WindowsLayoutTest(unittest.TestCase):
                     rotate.main()
                 batch = list(rotate.candidates())
                 with patch("os.open", side_effect=busy):
-                    self.assertEqual(rotate.pack(batch), 1)
-            self.assertFalse((state / "pending").exists())
+                    self.assertEqual(rotate.pack(batch), (None, 1))
+                self.assertEqual(rotate.queued(), [])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import tarfile
 import tempfile
 import unittest
 
+import _testenv  # noqa: F401  (must precede project imports)
 import restore
 
 
