@@ -66,6 +66,11 @@ class RoundTrip(unittest.TestCase):
             with patch.object(rotate, "drive", side_effect=cloud):
                 rotate.finish(db, "/remote")
                 self.assertEqual(db.execute("SELECT count(*) FROM files").fetchone()[0], 2)
+                progress = json.loads((state / "status.json").read_text())
+                entry = progress["recent_packs"][-1]
+                self.assertEqual((entry["name"], entry["files"]), (package, 2))
+                self.assertTrue({"pack_seconds", "upload_seconds", "verify_seconds"} <= entry.keys())
+                self.assertIsNone(progress["current"])
                 files[1].write_bytes(b"changed")
                 with patch.object(time, "time", return_value=stale):
                     data = (remote / package).read_bytes()

@@ -14,7 +14,8 @@ import tempfile
 from rotate import BDPAN, GPG, STATE, WSL
 
 DEFAULT_LABEL = "io.github.yintamaa.chat-media-vault"
-SCRIPTS = ("recovery.py", "rotate.py", "restore.py", "restore.command", "authorize.command", "backup-key.command")
+SCRIPTS = ("recovery.py", "rotate.py", "restore.py", "status.py", "dashboard.py", "dashboard.html",
+           "restore.command", "authorize.command", "backup-key.command", "dashboard.command")
 RUNNER = """#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 exec /usr/bin/python3 -B rotate.py scheduled >>run.log 2>>error.log

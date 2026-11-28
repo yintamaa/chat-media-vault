@@ -70,6 +70,38 @@ launchctl kickstart "gui/$(id -u)/$(cat "$STATE/service-label")"
 
 `config.json` 中的 `local_retention_days` 默认为 `null`（保留本机原件）。设为 90 或 30 后，后续归档会再次回下载对应云端包，校验包和本地文件，清理超过该天数且内容未变的本地原件。原应用中的旧附件此后可能需要手动恢复。开启本地清理前应验证所选的密钥恢复方式。
 
+## 看板与 UI 接入
+
+看板展示归档进度、当前速度、预计完成时间、当前阶段，以及每个包在打包加密、上传和回读校验上各用了多久，便于判断瓶颈所在。启动方式：
+
+```sh
+"$HOME/Library/Application Support/ChatMediaArchive/dashboard.command"
+```
+
+程序会在浏览器中打开 `http://127.0.0.1:8765/`，关闭终端即停止。可用 `--port` 更换端口。Windows 上在 WSL 中运行 `~/.local/share/ChatMediaArchive/dashboard.command`。进度和耗时由归档任务在运行中写入 `status.json`，升级后从下一轮归档开始显示。
+
+其他界面（菜单栏工具、脚本、自建前端）可通过以下两种方式读取同一份状态：
+
+- `GET http://127.0.0.1:8765/api/status`：看板运行期间可用，返回 JSON。
+- `rotate.py status`：不需要启动看板，直接输出相同的 JSON。
+
+字段的大小单位为字节，时长单位为秒，时间为 Unix 时间戳。`schema` 为格式版本，当前为 1。
+
+| 字段 | 内容 |
+| --- | --- |
+| `worker` | `state` 取值为 `running`、`idle`、`failed`、`interrupted`、`never`；`phase` 为当前阶段，`phase_label` 为中文名称 |
+| `progress` | 本轮扫描到的附件总量、已归档量、剩余量和百分比；尚未扫描时为 `null` |
+| `speed` | 按最近 10 个包计算的速度 `bytes_per_second` 和预计剩余时间 `eta_seconds` |
+| `current` | 正在处理的包：附件数、原始大小、已完成阶段的耗时 |
+| `recent_packs` | 最近 30 个包的 `pack_seconds`、`upload_seconds`、`verify_seconds` 等 |
+| `cloud` | 索引中各附件最新版本的数量、原始大小及所在包数；同一附件的旧版本包仍保留在网盘，不计入 |
+| `schedule` | 上次完成时间、下次运行时间和本机保留设置 |
+| `error`、`error_log` | 最近一次失败原因和 `error.log` 末尾几行 |
+
+状态中只有数量、大小、耗时和包名，不含密钥、口令或附件路径，错误信息中的路径会被替换为「‹路径›」。看板只监听本机地址，同一台电脑上的其他账户也能读取状态。
+
+`POST /api/run` 可请求立即运行，请求头需带 `Authorization: Bearer <令牌>`。令牌保存在安装目录的 `dashboard-token` 文件中，仅当前用户可读；`dashboard.command` 打开的页面会自动带上令牌，直接访问地址打开的页面只能查看，不能触发运行。服务拒绝 Host 不是 `127.0.0.1` 或 `localhost` 的请求，也不提供跨域访问；网页前端请通过自己的本地后端或 `rotate.py status` 接入。
+
 ## 把恢复密钥备份到百度网盘
 
 每轮归档会先备份恢复密钥。程序自动生成 256 位随机口令，保存在 macOS 登录钥匙串中，服务名为 `io.github.yintamaa.chat-media-vault.recovery`，账户名为云端目录尾部的 `archive_id`。随后用口令加密 `recovery.key` 并上传至同一归档目录的 `recovery-key-auto-….gpg`。每轮从云端取回副本、校验 SHA-256、解密并与原件逐字节比对，成功后才开始处理本轮附件。同一归档、密钥和口令始终复用相同的密文；中断后可以重试。

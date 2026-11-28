@@ -23,6 +23,7 @@ import time
 import uuid
 
 import recovery
+import status
 
 HOME = Path.home()
 WSL = recovery.WSL
@@ -121,6 +122,28 @@ def candidates():
                     yield path.relative_to(base).as_posix(), signature(st)
 
 
+RECENT_PACKS = 30
+
+
+def load_status():
+    return status.load_worker(STATE)
+
+
+def report(**fields):
+    """Record worker progress for the dashboard. Status is best effort and never stops archiving."""
+    if "phase" in fields:
+        fields["phase_started_at"] = time.time()
+    data = load_status()
+    data.update(fields, updated_at=time.time(), pid=os.getpid())
+    staged = STATE / f".status-{os.getpid()}.json"
+    try:
+        staged.write_text(json.dumps(data, ensure_ascii=False))
+        os.replace(staged, STATE / "status.json")
+    except OSError:
+        with contextlib.suppress(OSError):
+            staged.unlink()
+
+
 def gpg():
     return [str(GPG), "--no-options", "--homedir", str(STATE / "gnupg"), "--batch",
             "--no-symkey-cache", "--pinentry-mode", "loopback",
@@ -148,6 +171,9 @@ class HashReader:
 def pack(batch):
     """Pack the batch and return how many files were locked by another program."""
     locked = 0
+    started = time.time()
+    report(phase="packing", current=dict(files=len(batch), bytes=sum(sig[2] for _, sig in batch),
+                                         started_at=started))
     with tempfile.TemporaryDirectory(dir=STATE, prefix="build-") as tmp:
         work = Path(tmp) / "pending"
         work.mkdir()
@@ -188,6 +214,8 @@ def pack(batch):
         if rows:
             (work / "manifest.json").write_text(json.dumps([filename, rows], ensure_ascii=False))
             work.rename(STATE / "pending")
+            report(current=dict(name=filename, files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows),
+                                started_at=started, pack_seconds=round(time.time() - started, 1)))
     return locked
 
 
@@ -269,9 +297,19 @@ def finish(db, remote):
     if not work.exists():
         return
     name, rows = json.loads((work / "manifest.json").read_text())
+    current = load_status().get("current") or {}
+    if current.get("name") != name:
+        # A pack left over from an interrupted run has no packing time.
+        current = dict(name=name, files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows))
     with (work / name).open("rb") as src:
         digest = copy_hash(src)
+    uploaded = time.time()
+    current.setdefault("started_at", uploaded)
+    report(phase="uploading", current=current)
     drive("upload", str(work / name), remote + "/" + name)
+    verified = time.time()
+    current["upload_seconds"] = round(verified - uploaded, 1)
+    report(phase="verifying", current=current)
     with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
         package = download(remote, name, Path(tmp), digest)
         check_contents(package, rows)
@@ -281,6 +319,14 @@ def finish(db, remote):
     retired = STATE / ("done-" + uuid.uuid4().hex)
     work.rename(retired)
     shutil.rmtree(retired)
+    finished = time.time()
+    data = load_status()
+    entry = dict(current, verify_seconds=round(finished - verified, 1), finished_at=finished,
+                 run_started_at=data.get("run_started_at"))
+    run = data.get("run") or {}
+    run.update(packs=run.get("packs", 0) + 1, files=run.get("files", 0) + len(rows),
+               bytes=run.get("bytes", 0) + entry["bytes"])
+    report(current=None, run=run, recent_packs=((data.get("recent_packs") or []) + [entry])[-RECENT_PACKS:])
     print(f"已从网盘取回并校验 {len(rows)} 个附件，归档 {name}", flush=True)
 
 
@@ -325,6 +371,11 @@ def backup_key(db, remote):
     print(f"密钥已从网盘取回并通过解密校验：{path}", flush=True)
 
 
+def archived(db, rel, sig):
+    row = db.execute("SELECT sig FROM files WHERE path=?", (rel,)).fetchone()
+    return bool(row) and json.loads(row[0]) == sig
+
+
 def rotate(db, force):
     config = json.loads((STATE / "config.json").read_text())
     days = config["local_retention_days"]
@@ -333,19 +384,35 @@ def rotate(db, force):
     last = db.execute("SELECT value FROM meta WHERE key='completed'").fetchone()
     if not force and last and time.time() - float(last[0]) < WEEK:
         print("本周归档已完成")
+        if load_status().get("state") != "idle":
+            report(state="idle", phase="done", current=None)
         return
     remote = "ChatMediaArchive-" + config["archive_id"]
+    report(state="running", phase="binding", run_started_at=time.time(), current=None, error=None,
+           run=dict(packs=0, files=0, bytes=0, deferred=0), scan=None)
     prepare_remote(db, remote)
+    report(phase="key-backup")
     backup_key(db, remote)
     if not list(roots()):
         if WSL:
             raise RuntimeError(f"未能读取 QQ 或微信附件目录。请确认本机存在附件，或在 {STATE / 'windows.json'} 中修改数据目录。")
         raise RuntimeError("未能读取 QQ 或微信附件目录。请在 macOS 的其他应用数据访问提示中允许 Chat Media Vault，并确认本机存在附件。")
     finish(db, remote)
+    # A counting pass gives the dashboard totals and an ETA; the second pass keeps memory to one batch.
+    report(phase="scanning")
+    totals = dict(files=0, bytes=0, pending_files=0, pending_bytes=0)
+    for rel, sig in candidates():
+        totals["files"] += 1
+        totals["bytes"] += sig[2]
+        if not archived(db, rel, sig):
+            totals["pending_files"] += 1
+            totals["pending_bytes"] += sig[2]
+    # A pack resumed before the scan is already excluded from pending; record the baseline.
+    run = load_status().get("run") or {}
+    report(scan=dict(totals, at=time.time(), run_files=run.get("files", 0), run_bytes=run.get("bytes", 0)))
     batch, size, deferred = [], 0, 0
     for rel, sig in candidates():
-        row = db.execute("SELECT sig FROM files WHERE path=?", (rel,)).fetchone()
-        if row and json.loads(row[0]) == sig:
+        if archived(db, rel, sig):
             continue
         if batch and (size + sig[2] > BATCH or len(batch) >= LIMIT):
             deferred += pack(batch)
@@ -361,18 +428,26 @@ def rotate(db, force):
         deferred += pack(batch)
         finish(db, remote)
     if days is not None:
+        report(phase="pruning")
         prune(db, remote, days)
     if deferred:
+        run = load_status().get("run") or {}
+        report(run=dict(run, deferred=deferred))
         raise RuntimeError(f"{deferred} 个附件因临时空间不足或文件被占用，等待重试")
     with db:
         db.execute("INSERT OR REPLACE INTO meta VALUES('completed',?)", (str(time.time()),))
+    report(state="idle", phase="done", current=None)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["init", "scan", "run", "scheduled", "backup-key", "show-passphrase"])
+    parser.add_argument("action", choices=["init", "scan", "run", "scheduled", "backup-key", "show-passphrase",
+                                           "status"])
     action = parser.parse_args().action
     os.umask(0o077)
+    if action == "status":
+        print(json.dumps(status.build(STATE), ensure_ascii=False, indent=2))
+        return
     if action == "scan":
         n = size = 0
         for _, sig in candidates():
@@ -394,11 +469,16 @@ def main():
             backup_key(db, remote)
         return
     with (STATE / "lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("已有归档任务正在运行")
-            return
+        # The dashboard probes this lock for an instant; a brief retry keeps that from skipping a run.
+        for attempt in range(5):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt == 4:
+                    print("已有归档任务正在运行")
+                    return
+                time.sleep(0.2)
         if action == "init":
             (STATE / "gnupg").mkdir(exist_ok=True, mode=0o700)
             if not (STATE / "config.json").exists():
@@ -409,15 +489,20 @@ def main():
                     json.dump({"archive_id": uuid.uuid4().hex[:16],
                                "local_retention_days": None}, cfg, indent=2)
             return
-        if not (STATE / "recovery.key").is_file():
-            raise RuntimeError("请从备份恢复 recovery.key")
-        for pattern in ("build-*", "verify-*", "done-*"):
-            for tmp in STATE.glob(pattern):
-                shutil.rmtree(tmp)
-        with contextlib.closing(sqlite3.connect(STATE / "index.sqlite")) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,digest TEXT)")
-            db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
-            rotate(db, action == "run")
+        try:
+            if not (STATE / "recovery.key").is_file():
+                raise RuntimeError("请从备份恢复 recovery.key")
+            for pattern in ("build-*", "verify-*", "done-*"):
+                for tmp in STATE.glob(pattern):
+                    shutil.rmtree(tmp)
+            with contextlib.closing(sqlite3.connect(STATE / "index.sqlite")) as db:
+                db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,digest TEXT)")
+                db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
+                rotate(db, action == "run")
+        except BaseException as exc:
+            report(state="failed", current=None,
+                   error=dict(at=time.time(), message=str(exc) or type(exc).__name__))
+            raise
 
 
 if __name__ == "__main__":
