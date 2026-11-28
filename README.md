@@ -20,7 +20,7 @@ open -a Terminal "$HOME/Library/Application Support/ChatMediaArchive/authorize.c
 
 安装位置为 `~/Library/Application Support/ChatMediaArchive`。首次运行 `rotate.py init` 生成本机配置和随机恢复密钥。请将 **recovery.key** 另存到自己的密码管理器或其他独立安全位置。换机恢复附件时需要该密钥。程序首次上传时用随机标记文件绑定专属云端目录；云端包长期保留。目录、密钥和索引均存放在仓库之外。
 
-通过百度官方 bdpan 的网页授权登录目标账号。双击安装目录下的 `authorize.command`，阅读官方安全提示后在终端输入 yes。程序会打开授权页面。网页授权完成后回终端按回车，即可检查登录状态并立即启动归档。launchd 每小时检查一次。首次登录后开始归档，成功后间隔七天再运行。要立即运行，可执行以下命令。
+通过百度官方 bdpan 的网页授权登录目标账号。双击安装目录下的 `authorize.command`，阅读官方安全提示后在终端输入 yes。程序会打开授权页面。网页授权完成后回终端按回车，即可检查登录状态并立即启动归档。后台由专属的 Chat Media Vault.app 执行。macOS 首次询问是否允许读取其他应用的数据时，请确认 QQ 和微信附件访问权限。launchd 每小时检查一次。首次登录后开始归档，成功后间隔七天再运行。要立即运行，可执行以下命令。
 
 ```sh
 STATE="$HOME/Library/Application Support/ChatMediaArchive"
@@ -33,24 +33,29 @@ launchctl kickstart "gui/$(id -u)/$(cat "$STATE/service-label")"
 
 ## 把恢复密钥备份到百度网盘
 
-授权后，在本机打开以下入口。网盘上的附件包共用一个恢复密钥，密钥只需备份一次。每次手动重做备份都会生成独立文件。
+每轮归档会先备份恢复密钥。程序自动生成 256 位随机口令，保存在 macOS 登录钥匙串中，服务名为 `io.github.yintamaa.chat-media-vault.recovery`，账户名为云端目录尾部的 `archive_id`。随后用口令加密 `recovery.key` 并上传至同一归档目录的 `recovery-key-auto-….gpg`。每轮从云端取回副本、校验 SHA-256、解密并与原件逐字节比对，成功后才开始处理本轮附件。同一归档、密钥和口令始终复用相同的密文；中断后可以重试。
+
+要立即单独运行密钥备份，可执行：
 
 ```sh
-open -a Terminal "$HOME/Library/Application Support/ChatMediaArchive/backup-key.command"
+"$HOME/Library/Application Support/ChatMediaArchive/backup-key.command"
 ```
 
-在终端输入两次独立的长口令。程序用 GnuPG AES-256 加密本机的 `recovery.key`，把密文保存到同一网盘目录的 `recovery-key-时间-随机编号.gpg`。上传后会回下载、核对 SHA-256 并解密，与本机原密钥逐字节比对。终端显示校验成功和云端路径后，才算完成备份。独立口令请记住或另存于密码管理器；即使拥有网盘账号，遗失它也无法解开密钥副本。
+**换机恢复需要两样东西**：网盘中的密钥副本，以及与它配套的独立口令。这里使用的登录钥匙串存储在本机。应通过密码管理器、加密备份或另一可信设备独立保管一份口令。可在「钥匙串访问」中按上述服务名和账户名查找。仅凭百度账号无法解开自动生成的密钥副本。旧版手工口令生成的云端文件仍使用各自原来的口令。
 
-**换机恢复**：从同一云端目录下载密钥副本和所需的附件包。在装有 GnuPG 的终端执行以下命令，将示例文件名换成下载的实际名称。GnuPG 会要求输入备份时设置的独立口令。
+从百度网盘下载密钥副本后，如当前 Mac 的登录钥匙串中已有对应口令，可在终端执行：
 
 ```sh
+set -o pipefail
 umask 077
 KEYDIR="$(mktemp -d)"
 KEY="$KEYDIR/recovery.key"
-gpg --output "$KEY" --decrypt "$HOME/Downloads/recovery-key-实际文件名.gpg"
+ARCHIVE_ID="替换为对应目录的16位编号"
+/usr/bin/security find-generic-password -s io.github.yintamaa.chat-media-vault.recovery -a "$ARCHIVE_ID" -w |
+  gpg --batch --pinentry-mode loopback --passphrase-fd 0 --output "$KEY" --decrypt "$HOME/Downloads/recovery-key-实际文件名.gpg"
 ```
 
-解密成功后，在下面的恢复命令中沿用这个 `KEY`。
+如已从独立备份取回口令，可直接用 `gpg --output "$KEY" --decrypt "$HOME/Downloads/recovery-key-实际文件名.gpg"` 并在 GnuPG 的提示中输入。解密成功后，在下面的附件恢复命令中沿用这个 `KEY`。
 
 ## 恢复一个云端包
 

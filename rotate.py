@@ -20,6 +20,8 @@ import tempfile
 import time
 import uuid
 
+import recovery
+
 HOME = Path.home()
 STATE = HOME / "Library/Application Support/ChatMediaArchive"
 BASE = HOME / "Library/Containers"
@@ -39,10 +41,29 @@ PATTERNS = [
 
 
 def roots():
+    # glob silently skips privacy-denied directories. A partial scan must not mark the week complete.
+    groups = {}
     for pattern in PATTERNS:
-        for root in BASE.glob(pattern):
-            if root.is_dir() and root.resolve() == root:
-                yield root
+        prefix, suffix = pattern.split("/*/")
+        groups.setdefault(BASE / prefix, []).append(suffix)
+    for parent, suffixes in groups.items():
+        try:
+            accounts = list(parent.iterdir())
+        except FileNotFoundError:
+            continue
+        except PermissionError as exc:
+            raise PermissionError(f"macOS 拒绝访问 {parent}。请允许 Chat Media Vault 访问其他应用的数据。") from exc
+        for account in accounts:
+            if not account.is_dir() or account.is_symlink():
+                continue
+            for suffix in suffixes:
+                root = account / suffix
+                try:
+                    st = root.stat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(st.st_mode) and root.resolve() == root:
+                    yield root
 
 
 def fail(error):
@@ -250,6 +271,13 @@ def prune(db, remote, days):
                 continue
 
 
+def backup_key(db, remote):
+    path = recovery.verify_or_upload(STATE, remote, GPG, drive, download)
+    with db:
+        db.execute("INSERT OR REPLACE INTO meta VALUES('verified_key_copy',?)", (path,))
+    print(f"密钥已从网盘取回并通过解密校验：{path}", flush=True)
+
+
 def rotate(db, force):
     config = json.loads((STATE / "config.json").read_text())
     days = config["local_retention_days"]
@@ -261,9 +289,10 @@ def rotate(db, force):
         return
     remote = "ChatMediaArchive-" + config["archive_id"]
     prepare_remote(db, remote)
-    finish(db, remote)
+    backup_key(db, remote)
     if not list(roots()):
-        raise RuntimeError("没有读到 QQ 或微信附件目录")
+        raise RuntimeError("未能读取 QQ 或微信附件目录。请在 macOS 的其他应用数据访问提示中允许 Chat Media Vault，并确认本机存在附件。")
+    finish(db, remote)
     batch, size, deferred = [], 0, 0
     for rel, sig in candidates():
         row = db.execute("SELECT sig FROM files WHERE path=?", (rel,)).fetchone()
@@ -292,7 +321,7 @@ def rotate(db, force):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["init", "scan", "run", "scheduled"])
+    parser.add_argument("action", choices=["init", "scan", "run", "scheduled", "backup-key"])
     action = parser.parse_args().action
     os.umask(0o077)
     if action == "scan":
@@ -303,6 +332,14 @@ def main():
         print(f"{n} 个候选附件，{size / 1e9:.2f} GB")
         return
     STATE.mkdir(exist_ok=True, parents=True, mode=0o700)
+    if action == "backup-key":
+        config = json.loads((STATE / "config.json").read_text())
+        remote = "ChatMediaArchive-" + config["archive_id"]
+        with contextlib.closing(sqlite3.connect(STATE / "index.sqlite")) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
+            prepare_remote(db, remote)
+            backup_key(db, remote)
+        return
     with (STATE / "lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

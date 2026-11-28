@@ -1,55 +1,68 @@
 import os
 from pathlib import Path
-import runpy
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import recovery
 import rotate
 
 
-backup = runpy.run_path(str(Path(__file__).with_name("backup-key.command")))["backup"]
-
-
 class KeyBackupTest(unittest.TestCase):
-    def test_restore_from_cloud_copy_without_original_mac(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            state = root / "state"
-            cloud = root / "cloud"
+    def test_unattended_backup_retry_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            cloud = Path(tmp) / "cloud"
             cloud.mkdir()
             uploads = []
+            fail_readback = True
 
-            def drive(command, *args):
-                if command == "mkdir":
-                    (cloud / args[0]).mkdir()
-                elif command == "upload":
-                    uploads.append(Path(args[0]).name)
-                    shutil.copyfile(args[0], cloud / args[1])
+            def drive(command, source, target):
+                nonlocal fail_readback
+                if command == "upload":
+                    uploads.append((target, Path(source).read_bytes()))
+                    shutil.copyfile(source, cloud / Path(target).name)
                 elif command == "download":
-                    shutil.copy(cloud / args[0], args[1])
-                elif command != "ls":
+                    if fail_readback:
+                        fail_readback = False
+                        raise RuntimeError("offline")
+                    shutil.copy(cloud / Path(source).name, target)
+                else:
                     self.fail(command)
 
-            with patch.object(rotate, "STATE", state), patch.object(rotate, "drive", side_effect=drive):
+            password = os.urandom(32).hex().encode()
+            with patch.object(rotate, "STATE", state), patch.object(rotate, "drive", side_effect=drive), \
+                    patch.object(recovery, "keychain_password", return_value=password):
                 with patch("sys.argv", ["rotate.py", "init"]):
                     rotate.main()
-                key = (state / "recovery.key").read_bytes()
-                with self.assertRaises(ValueError):
-                    backup(" ")
-                with self.assertRaises(ValueError):
-                    backup(key.decode().strip())
-                password = os.urandom(24).hex()
-                path = cloud / backup(password)
-                self.assertEqual(uploads, ["archive-id.txt", path.name])
-                self.assertNotIn(key.strip(), path.read_bytes())
+                original = (state / "recovery.key").read_bytes()
+                db = sqlite3.connect(":memory:")
+                self.addCleanup(db.close)
+                db.execute("CREATE TABLE meta(key PRIMARY KEY,value)")
+                with self.assertRaisesRegex(RuntimeError, "offline"):
+                    rotate.backup_key(db, "vault")
+                self.assertIsNone(db.execute("SELECT value FROM meta").fetchone())
+                rotate.backup_key(db, "vault")
+                rotate.backup_key(db, "vault")
+                self.assertEqual(len(set(uploads)), 1)
+                name, ciphertext = uploads[0]
+                self.assertEqual(db.execute("SELECT value FROM meta").fetchone()[0], name)
+                self.assertNotIn(original.strip(), ciphertext)
                 shutil.rmtree(state)
-                home = root / "new-gpg-home"
+                home = Path(tmp) / "new-gpg-home"
                 home.mkdir(mode=0o700)
-                decrypt = [rotate.GPG, "--homedir", home, "--batch", "--no-symkey-cache",
-                           "--pinentry-mode", "loopback", "--passphrase-fd", "0", "--decrypt", path]
-                self.assertNotEqual(subprocess.run(decrypt, input=b"wrong\n", capture_output=True).returncode, 0)
-                restored = subprocess.run(decrypt, input=password.encode() + b"\n", capture_output=True, check=True)
-                self.assertEqual(restored.stdout, key)
+                cmd = [rotate.GPG, "--homedir", home, "--batch", "--no-symkey-cache",
+                       "--pinentry-mode", "loopback", "--passphrase-fd", "0", "--decrypt",
+                       cloud / Path(name).name]
+                self.assertNotEqual(subprocess.run(cmd, input=b"wrong\n", capture_output=True).returncode, 0)
+                result = subprocess.run(cmd, input=password + b"\n", capture_output=True, check=True)
+                self.assertEqual(result.stdout, original)
+
+    def test_keychain_locked_does_not_generate_replacement(self):
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 36)) as run:
+            with self.assertRaisesRegex(RuntimeError, "读取失败"):
+                recovery.keychain_password("ab" * 8)
+            run.assert_called_once()
