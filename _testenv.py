@@ -14,3 +14,4 @@ _root = Path(tempfile.mkdtemp(prefix="cmv-test-state-"))
 atexit.register(shutil.rmtree, _root, True)
 rotate.STATE = _root
 rotate.windows_folders.cache_clear()
+rotate.RETRY_DELAYS = (0, 0)

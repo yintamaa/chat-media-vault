@@ -102,8 +102,32 @@ def roots():
                     yield base, root
 
 
-def fail(error):
-    raise error
+def walk(root, attempts=5):
+    """Yield (directory, file names) like os.walk without following links.
+
+    macOS can interrupt a directory read inside another app's container (EINTR). Such reads
+    are retried; any other error still stops the scan, because a partial scan must never
+    mark the week complete.
+    """
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        for attempt in range(attempts):
+            try:
+                with os.scandir(directory) as it:
+                    entries = list(it)
+                break
+            except InterruptedError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
+        names = []
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                pending.append(entry.path)
+            else:
+                names.append(entry.name)
+        yield directory, names
 
 
 def signature(st):
@@ -113,7 +137,7 @@ def signature(st):
 def candidates():
     cutoff = time.time() - 7 * 86400
     for base, root in roots():
-        for directory, _, names in os.walk(root, onerror=fail):
+        for directory, names in walk(root):
             for name in names:
                 path = Path(directory) / name
                 try:
@@ -269,6 +293,29 @@ def pack(batch):
     return item, locked
 
 
+# Pauses before retrying a transfer that failed for a reason other than authorisation.
+RETRY_DELAYS = (10, 30)
+
+
+class DriveError(RuntimeError):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def transfer(*args):
+    """Run a bdpan upload or download, retrying transient failures."""
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            return drive(*args)
+        except (DriveError, subprocess.TimeoutExpired) as exc:
+            # A status such as authorization_required needs the user; retrying cannot help.
+            if delay is None or getattr(exc, "status", None):
+                raise
+            print(f"bdpan {args[0]} 失败，{delay} 秒后重试：{exc}", flush=True)
+            time.sleep(delay)
+
+
 def drive(*args):
     cli = [BDPAN, *args, "--json", "--no-check-update", "--auth-flow", "cli",
            "--skill-name", "baidu-drive", "--skill-version", "v1.7.8"]
@@ -276,16 +323,16 @@ def drive(*args):
     try:
         reply = json.loads(result.stdout)
     except ValueError:
-        raise RuntimeError(f"bdpan {args[0]} 返回无效响应，退出码 {result.returncode}") from None
+        raise DriveError(f"bdpan {args[0]} 返回无效响应，退出码 {result.returncode}") from None
     if isinstance(reply, list) and args[0] == "ls" and not result.returncode:
         return reply
     if not isinstance(reply, dict):
-        raise RuntimeError(f"bdpan {args[0]} 返回意外的 JSON 格式，退出码 {result.returncode}")
+        raise DriveError(f"bdpan {args[0]} 返回意外的 JSON 格式，退出码 {result.returncode}")
     if result.returncode or reply.get("code", 0) != 0:
         data = reply.get("data") or {}
         status = data.get("status") if isinstance(data, dict) else None
         reason = status or reply.get("code", result.returncode)
-        raise RuntimeError(f"bdpan {args[0]} 未完成 ({reason})")
+        raise DriveError(f"bdpan {args[0]} 未完成 ({reason})", status)
     return reply
 
 
@@ -334,12 +381,18 @@ def check_contents(package, rows):
 
 
 def download(remote, name, directory, digest):
-    drive("download", remote + "/" + name, str(directory))
     package = directory / name
-    with package.open("rb") as src:
-        if copy_hash(src) != digest:
+    for delay in (*RETRY_DELAYS, None):
+        with contextlib.suppress(FileNotFoundError):
+            package.unlink()  # never let a partial earlier attempt pass for the download
+        transfer("download", remote + "/" + name, str(directory))
+        with package.open("rb") as src:
+            if copy_hash(src) == digest:
+                return package
+        if delay is None:
             raise RuntimeError("网盘回下载的文件校验失败")
-    return package
+        print(f"回下载的 {name} 校验不符，{delay} 秒后重新下载", flush=True)
+        time.sleep(delay)
 
 
 def upload(item, remote):
@@ -355,7 +408,7 @@ def upload(item, remote):
                entry=dict(name=name, files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows),
                           started_at=timing.get("started_at", began), pack_seconds=timing.get("pack_seconds")))
     track(name, "uploading", **job["entry"])
-    drive("upload", str(item / name), remote + "/" + name)
+    transfer("upload", str(item / name), remote + "/" + name)
     job["entry"]["upload_seconds"] = round(time.time() - began, 1)
     return job
 
