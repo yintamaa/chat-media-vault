@@ -1,0 +1,72 @@
+import contextlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import rotate
+
+
+class RoundTrip(unittest.TestCase):
+    def test_retry_restore_and_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            tmp = Path(tmp).resolve()
+            base = tmp / "containers"
+            state = Path(tmp) / "state"
+            remote = Path(tmp) / "remote"
+            remote.mkdir()
+            stack.enter_context(patch.object(rotate, "BASE", base))
+            stack.enter_context(patch.object(rotate, "STATE", state))
+            stack.enter_context(patch("sys.argv", ["rotate", "init"]))
+            rotate.main()
+            folder = base / rotate.PATTERNS[0].replace("*", "fixture")
+            folder.mkdir(parents=True)
+            files = [folder / "keep.jpg", folder / "changed.jpg"]
+            for f in files:
+                f.write_bytes(os.urandom(8192))
+            stale = time.time() + 100 * 86400
+            with patch.object(time, "time", return_value=stale):
+                rows = list(rotate.candidates())
+            self.assertEqual(len(rows), 2)
+            rotate.pack(rows)
+            package, entries = json.loads((state / "pending/manifest.json").read_text())
+
+            def cloud(command, *args):
+                if command == "upload":
+                    shutil.copy(args[-2], remote / package)
+                elif command == "download":
+                    shutil.copy(remote / package, Path(args[-1]) / package)
+                else:
+                    self.fail(command)
+
+            db = sqlite3.connect(":memory:")
+            db.execute("CREATE TABLE files(path PRIMARY KEY,sig,sha,pack,digest)")
+            with patch.object(rotate, "drive", side_effect=OSError("offline")):
+                with self.assertRaises(OSError):
+                    rotate.finish(db, "/remote")
+            self.assertTrue((state / "pending" / package).exists())
+            with patch.object(rotate, "drive", side_effect=cloud):
+                rotate.finish(db, "/remote")
+                self.assertEqual(db.execute("SELECT count(*) FROM files").fetchone()[0], 2)
+                files[1].write_bytes(b"changed")
+                with patch.object(time, "time", return_value=stale):
+                    data = (remote / package).read_bytes()
+                    (remote / package).write_bytes(b"corrupt")
+                    with self.assertRaises(RuntimeError):
+                        rotate.prune(db, "/remote", 90)
+                    self.assertTrue(files[0].exists())
+                    (remote / package).write_bytes(data)
+                    rotate.prune(db, "/remote", 90)
+                self.assertFalse(files[0].exists())
+                self.assertEqual(files[1].read_bytes(), b"changed")
+                rotate.check_contents(remote / package, entries)
+            db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

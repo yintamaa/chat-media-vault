@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+.env
+*.key
+*.sqlite*
+*.log
+*.gpg
+config.json
+archive-id.txt
+service-label
+gnupg/
+pending/

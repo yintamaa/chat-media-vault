@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Archive QQ and WeChat attachments in independently recoverable encrypted batches."""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+
+HOME = Path.home()
+STATE = HOME / "Library/Application Support/ChatMediaArchive"
+BASE = HOME / "Library/Containers"
+BDPAN = HOME / ".local/bin/bdpan"
+GPG = next((p for p in ("/opt/homebrew/bin/gpg", "/usr/local/bin/gpg") if os.access(p, os.X_OK)),
+           shutil.which("gpg") or "gpg")
+MIB = 1024 ** 2
+BATCH = 64 * MIB
+LIMIT = 1000
+WEEK = 7 * 86400
+PATTERNS = [
+    *(f"com.tencent.qq/Data/Library/Application Support/QQ/*/nt_data/{kind}"
+      for kind in ("Pic", "Video", "File", "Emoji", "Ptt")),
+    *(f"com.tencent.xinWeChat/Data/Documents/xwechat_files/*/msg/{kind}"
+      for kind in ("attach", "video", "file")),
+]
+
+
+def roots():
+    for pattern in PATTERNS:
+        for root in BASE.glob(pattern):
+            if root.is_dir() and root.resolve() == root:
+                yield root
+
+
+def fail(error):
+    raise error
+
+
+def signature(st):
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def candidates():
+    cutoff = time.time() - 7 * 86400
+    for root in roots():
+        for directory, _, names in os.walk(root, onerror=fail):
+            for name in names:
+                path = Path(directory) / name
+                try:
+                    st = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_ctime < cutoff and st.st_mtime < cutoff:
+                    yield str(path.relative_to(BASE)), signature(st)
+
+
+def gpg():
+    return [str(GPG), "--no-options", "--homedir", str(STATE / "gnupg"), "--batch",
+            "--no-symkey-cache", "--pinentry-mode", "loopback",
+            "--passphrase-file", str(STATE / "recovery.key")]
+
+
+def copy_hash(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(MIB), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+class HashReader:
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+
+    def read(self, size):
+        chunk = self.stream.read(size)
+        self.digest.update(chunk)
+        return chunk
+
+
+def pack(batch):
+    with tempfile.TemporaryDirectory(dir=STATE, prefix="build-") as tmp:
+        work = Path(tmp) / "pending"
+        work.mkdir()
+        filename = f"chat-{uuid.uuid4().hex}.tar.gz.gpg"
+        rows = []
+        cmd = gpg() + ["--cipher-algo", "AES256", "--compress-algo", "none",
+                       "--output", str(work / filename), "--symmetric"]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+            with proc.stdin, gzip.GzipFile(fileobj=proc.stdin, mode="wb", compresslevel=1) as gz, \
+                    tarfile.open(fileobj=gz, mode="w|") as tar:
+                for rel, sig in batch:
+                    path = BASE / rel
+                    if path.resolve() != path:
+                        continue
+                    try:
+                        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    except FileNotFoundError:
+                        continue
+                    with os.fdopen(fd, "rb") as src:
+                        st = os.fstat(fd)
+                        if signature(st) != sig or not stat.S_ISREG(st.st_mode):
+                            continue
+                        item = tarfile.TarInfo(rel)
+                        item.size, item.mode, item.mtime = st.st_size, 0o600, int(st.st_mtime)
+                        reader = HashReader(src)
+                        tar.addfile(item, reader)
+                        if signature(os.fstat(fd)) != sig:
+                            raise RuntimeError("附件在打包时变更，将在下次重试")
+                        rows.append([rel, sig, reader.digest.hexdigest()])
+            if proc.wait():
+                raise RuntimeError("加密失败")
+        if rows:
+            (work / "manifest.json").write_text(json.dumps([filename, rows], ensure_ascii=False))
+            work.rename(STATE / "pending")
+
+
+def drive(*args):
+    cli = [BDPAN, *args, "--json", "--no-check-update", "--auth-flow", "cli",
+           "--skill-name", "baidu-drive", "--skill-version", "v1.7.8"]
+    result = subprocess.run(cli, stdin=subprocess.DEVNULL, capture_output=True, timeout=3600)
+    try:
+        reply = json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError(f"bdpan {args[0]} 返回无效响应，退出码 {result.returncode}") from None
+    if result.returncode or reply.get("code", 0) != 0:
+        data = reply.get("data") or {}
+        status = data.get("status") if isinstance(data, dict) else None
+        reason = status or reply.get("code", result.returncode)
+        raise RuntimeError(f"bdpan {args[0]} 未完成 ({reason})")
+    return reply
+
+
+def prepare_remote(db, remote):
+    # A small readback also checks pending web authorization, write access and account continuity.
+    marker = STATE / "archive-id.txt"
+    if not marker.exists():
+        with marker.open("x") as out:
+            out.write(uuid.uuid4().hex)
+    bound = db.execute("SELECT value FROM meta WHERE key='bound'").fetchone()
+    if not bound:
+        drive("ls", "--limit", "1")
+        try:
+            drive("mkdir", remote)
+        except RuntimeError:
+            drive("ls", remote, "--limit", "1")
+        drive("upload", str(marker), remote + "/" + marker.name)
+    with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+        download(remote, marker.name, Path(tmp), hashlib.sha256(marker.read_bytes()).hexdigest())
+    with db:
+        db.execute("INSERT OR IGNORE INTO meta VALUES('bound','1')")
+
+
+def check_contents(package, rows):
+    expected = {rel: (sig[2], digest) for rel, sig, digest in rows}
+    with subprocess.Popen(gpg() + ["--decrypt", str(package)], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        with proc.stdout, tarfile.open(fileobj=proc.stdout, mode="r|gz") as tar:
+            for member in tar:
+                if not member.isfile() or member.name not in expected:
+                    raise RuntimeError("归档成员与清单不符")
+                size, digest = expected.pop(member.name)
+                if member.size != size or copy_hash(tar.extractfile(member)) != digest:
+                    raise RuntimeError("附件恢复校验失败")
+            while proc.stdout.read(MIB):
+                pass
+        if proc.wait() or expected:
+            raise RuntimeError("归档恢复校验未通过")
+
+
+def download(remote, name, directory, digest):
+    drive("download", remote + "/" + name, str(directory))
+    package = directory / name
+    with package.open("rb") as src:
+        if copy_hash(src) != digest:
+            raise RuntimeError("网盘回下载的文件校验失败")
+    return package
+
+
+def finish(db, remote):
+    work = STATE / "pending"
+    if not work.exists():
+        return
+    name, rows = json.loads((work / "manifest.json").read_text())
+    with (work / name).open("rb") as src:
+        digest = copy_hash(src)
+    drive("upload", str(work / name), remote + "/" + name)
+    with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+        package = download(remote, name, Path(tmp), digest)
+        check_contents(package, rows)
+    with db:
+        db.executemany("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)",
+                       [(rel, json.dumps(sig), sha, name, digest) for rel, sig, sha in rows])
+    retired = STATE / ("done-" + uuid.uuid4().hex)
+    work.rename(retired)
+    shutil.rmtree(retired)
+    print(f"已从网盘取回并校验 {len(rows)} 个附件，归档 {name}", flush=True)
+
+
+def prune(db, remote, days):
+    cutoff_ns = int((time.time() - days * 86400) * 1e9)
+    by_package = {}
+    allow = tuple(roots())
+    for rel, raw, sha, name, digest in db.execute("SELECT * FROM files"):
+        path = BASE / rel
+        if not any(r in path.parents for r in allow) or path.resolve() != path:
+            continue
+        sig = json.loads(raw)
+        if max(sig[3:]) >= cutoff_ns:
+            continue
+        try:
+            if signature(path.lstat()) == sig:
+                by_package.setdefault((name, digest), []).append((path, sig, sha))
+        except FileNotFoundError:
+            pass
+    for (name, digest), rows in by_package.items():
+        with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+            download(remote, name, Path(tmp), digest)
+        for path, sig, sha in rows:
+            try:
+                with path.open("rb") as src:
+                    if signature(os.fstat(src.fileno())) == sig and copy_hash(src) == sha:
+                        if signature(path.lstat()) == sig:
+                            path.unlink()
+            except FileNotFoundError:
+                continue
+
+
+def rotate(db, force):
+    config = json.loads((STATE / "config.json").read_text())
+    days = config["local_retention_days"]
+    if days is not None and (type(days) is not int or days < 7):
+        raise ValueError("local_retention_days 应为 null 或至少 7 天")
+    last = db.execute("SELECT value FROM meta WHERE key='completed'").fetchone()
+    if not force and last and time.time() - float(last[0]) < WEEK:
+        print("本周归档已完成")
+        return
+    remote = "ChatMediaArchive-" + config["archive_id"]
+    prepare_remote(db, remote)
+    finish(db, remote)
+    if not list(roots()):
+        raise RuntimeError("没有读到 QQ 或微信附件目录")
+    batch, size, deferred = [], 0, 0
+    for rel, sig in candidates():
+        row = db.execute("SELECT sig FROM files WHERE path=?", (rel,)).fetchone()
+        if row and json.loads(row[0]) == sig:
+            continue
+        if batch and (size + sig[2] > BATCH or len(batch) >= LIMIT):
+            pack(batch)
+            finish(db, remote)
+            batch, size = [], 0
+        # A large single attachment gets its own pack if two copies fit on disk.
+        if shutil.disk_usage(STATE).free < 2.2 * (max(BATCH, sig[2]) + MIB) + 512 * MIB:
+            deferred += 1
+            continue
+        batch.append((rel, sig))
+        size += sig[2]
+    if batch:
+        pack(batch)
+        finish(db, remote)
+    if days is not None:
+        prune(db, remote, days)
+    if deferred:
+        raise RuntimeError(f"临时空间不足，{deferred} 个附件等待重试")
+    with db:
+        db.execute("INSERT OR REPLACE INTO meta VALUES('completed',?)", (str(time.time()),))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["init", "scan", "run", "scheduled"])
+    action = parser.parse_args().action
+    os.umask(0o077)
+    if action == "scan":
+        n = size = 0
+        for _, sig in candidates():
+            n += 1
+            size += sig[2]
+        print(f"{n} 个候选附件，{size / 1e9:.2f} GB")
+        return
+    STATE.mkdir(exist_ok=True, parents=True, mode=0o700)
+    with (STATE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("已有归档任务正在运行")
+            return
+        if action == "init":
+            (STATE / "gnupg").mkdir(exist_ok=True, mode=0o700)
+            if not (STATE / "config.json").exists():
+                if not (STATE / "recovery.key").exists():
+                    with (STATE / "recovery.key").open("x") as key:
+                        key.write(secrets.token_urlsafe(48) + "\n")
+                with (STATE / "config.json").open("x") as cfg:
+                    json.dump({"archive_id": uuid.uuid4().hex[:16],
+                               "local_retention_days": None}, cfg, indent=2)
+            return
+        if not (STATE / "recovery.key").is_file():
+            raise RuntimeError("请从备份恢复 recovery.key")
+        for pattern in ("build-*", "verify-*", "done-*"):
+            for tmp in STATE.glob(pattern):
+                shutil.rmtree(tmp)
+        with contextlib.closing(sqlite3.connect(STATE / "index.sqlite")) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,digest TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
+            rotate(db, action == "run")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(f"{datetime.datetime.now():%F %T} {exc}", file=sys.stderr)
+        sys.exit(1)
