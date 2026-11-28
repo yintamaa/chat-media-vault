@@ -31,13 +31,34 @@ launchctl kickstart "gui/$(id -u)/$(cat "$STATE/service-label")"
 
 `config.json` 中的 `local_retention_days` 默认为 `null`（保留本机原件）。设为 90 或 30 后，后续归档会再次回下载对应云端包，校验包和本地文件，清理超过该天数且内容未变的本地原件。原应用中的旧附件此后可能需要手动恢复。修改保留时间前应单独保存恢复密钥。
 
+## 把恢复密钥备份到百度网盘
+
+授权后，在本机打开以下入口。网盘上的附件包共用一个恢复密钥，密钥只需备份一次。每次手动重做备份都会生成独立文件。
+
+```sh
+open -a Terminal "$HOME/Library/Application Support/ChatMediaArchive/backup-key.command"
+```
+
+在终端输入两次独立的长口令。程序用 GnuPG AES-256 加密本机的 `recovery.key`，把密文保存到同一网盘目录的 `recovery-key-时间-随机编号.gpg`。上传后会回下载、核对 SHA-256 并解密，与本机原密钥逐字节比对。终端显示校验成功和云端路径后，才算完成备份。独立口令请记住或另存于密码管理器；即使拥有网盘账号，遗失它也无法解开密钥副本。
+
+**换机恢复**：从同一云端目录下载密钥副本和所需的附件包。在装有 GnuPG 的终端执行以下命令，将示例文件名换成下载的实际名称。GnuPG 会要求输入备份时设置的独立口令。
+
+```sh
+umask 077
+KEYDIR="$(mktemp -d)"
+KEY="$KEYDIR/recovery.key"
+gpg --output "$KEY" --decrypt "$HOME/Downloads/recovery-key-实际文件名.gpg"
+```
+
+解密成功后，在下面的恢复命令中沿用这个 `KEY`。
+
 ## 恢复一个云端包
 
 从百度网盘将指定的 `.tar.gz.gpg` 包下载到本机。以下命令把内容恢复到一个新建的独立目录。将 PACKAGE 换成下载文件的实际路径。可以用 `sqlite3` 打开本机的 `index.sqlite`，在 `files` 表中按附件路径 `path` 查对应包名 `pack`。每个包也可以独立解密并列出内容。
 
 ```sh
 PACKAGE="$HOME/Downloads/具体包名.tar.gz.gpg"
-KEY="$HOME/Library/Application Support/ChatMediaArchive/recovery.key"
+KEY="${KEY:-$HOME/Library/Application Support/ChatMediaArchive/recovery.key}"
 RESTORED="$(mktemp -d "$HOME/Downloads/chat-restore.XXXXXXXX")"
 set -o pipefail
 gpg --batch --pinentry-mode loopback --passphrase-file "$KEY" --decrypt "$PACKAGE" | /usr/bin/tar -xz -C "$RESTORED"

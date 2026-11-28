@@ -149,7 +149,14 @@ def drive(*args):
 
 
 def prepare_remote(db, remote):
-    # A small readback also checks pending web authorization, write access and account continuity.
+    # Key backup can bind the same vault concurrently with the media worker.
+    with (STATE / "bind.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        bind_remote(db, remote)
+
+
+def bind_remote(db, remote):
+    # A small readback checks write access and account continuity.
     marker = STATE / "archive-id.txt"
     if not marker.exists():
         with marker.open("x") as out:
@@ -162,7 +169,7 @@ def prepare_remote(db, remote):
         except RuntimeError:
             drive("ls", remote, "--limit", "1")
         drive("upload", str(marker), remote + "/" + marker.name)
-    with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         download(remote, marker.name, Path(tmp), hashlib.sha256(marker.read_bytes()).hexdigest())
     with db:
         db.execute("INSERT OR IGNORE INTO meta VALUES('bound','1')")

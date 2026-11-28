@@ -56,7 +56,7 @@ def install():
         with plist.open("rb") as src:
             if str(script) not in plistlib.load(src).get("ProgramArguments", []):
                 sys.exit(f"同名服务指向其他程序，请检查 {plist}")
-    for name in ("rotate.py", "authorize.command"):
+    for name in ("rotate.py", "authorize.command", "backup-key.command"):
         write_file(STATE / name, (source / name).read_bytes(), 0o700)
     subprocess.run(["/usr/bin/python3", "-B", script, "init"], check=True)
     write_file(STATE / "service-label", (label + "\n").encode(), 0o600)
