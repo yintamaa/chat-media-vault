@@ -803,6 +803,10 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        # A requested stop; unfinished packs stay queued for the next run.
+        print(f"{datetime.datetime.now():%F %T} 任务已按请求停止，未完成的包将在下次运行时继续", file=sys.stderr)
+        sys.exit(130)
     except Exception as exc:
         print(f"{datetime.datetime.now():%F %T} {exc}", file=sys.stderr)
         sys.exit(1)

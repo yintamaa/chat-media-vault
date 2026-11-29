@@ -29,6 +29,8 @@ PHASES = {
     "done": "本轮完成",
 }
 LOG_TAIL = 16 * 1024
+# The worker writes one "YYYY-MM-DD HH:MM:SS message" line per failure; skip traceback lines.
+LOG_ENTRY = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ")
 # Error text can name chat-account folders; keep only the message around the path.
 PATH = re.compile(r"(?:/Users|/home|/mnt|/private|/var|/tmp|/Volumes)/[^，。；：\n'\"“”]*")
 _index_cache = {}
@@ -120,7 +122,7 @@ def error_lines(state, limit=5):
         return []
     if start:
         lines = lines[1:]  # the first line of a partial read may be cut
-    return [redact(line) for line in lines if line.strip()][-limit:]
+    return [redact(line) for line in lines if LOG_ENTRY.match(line)][-limit:]
 
 
 def build(state, config=None):

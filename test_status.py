@@ -100,12 +100,13 @@ class StatusTest(unittest.TestCase):
             db.close()
             secret = "/Users/a/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_secret/msg/file"
             (state / "status.json").write_text(json.dumps(dict(state="failed", error=dict(at=1, message=f"系统拒绝访问 {secret}。请检查"))))
-            (state / "error.log").write_text("x" * 20000 + f"\n2026 [Errno 13] Permission denied: '{secret}'\n")
+            (state / "error.log").write_text("x" * 20000 + f"\n2026-11-29 02:46:44 [Errno 13] Permission denied: '{secret}'\n"
+                                             "Traceback (most recent call last):\n  File \"/x.py\", line 1\nKeyboardInterrupt\n")
             s = status.build(state)
             text = json.dumps(s, ensure_ascii=False)
             self.assertNotIn("wxid_secret", text)
             self.assertIn("请检查", s["error"]["message"])
-            self.assertEqual(s["error_log"], ["2026 [Errno 13] Permission denied: '‹路径›'"])
+            self.assertEqual(s["error_log"], ["2026-11-29 02:46:44 [Errno 13] Permission denied: '‹路径›'"])
             self.assertEqual(s["cloud"], dict(packs=0, files=0, bytes=0))
 
     def test_dead_worker_is_reported_as_interrupted(self):
