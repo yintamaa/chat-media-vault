@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import random
 import secrets
 import shutil
 import sqlite3
@@ -363,6 +364,30 @@ def bind_remote(db, remote):
         db.execute("INSERT OR IGNORE INTO meta VALUES('bound','1')")
 
 
+def ensure_pack_table(db):
+    # Encrypted size of each verified pack, so cleanup can check the cloud copy from metadata.
+    db.execute("CREATE TABLE IF NOT EXISTS packs(name TEXT PRIMARY KEY,size INTEGER,digest TEXT,verified_at REAL)")
+    # Attachments whose cloud pack was lost after their local original had been cleaned up.
+    db.execute("CREATE TABLE IF NOT EXISTS lost_files(path TEXT PRIMARY KEY,pack TEXT,detected_at REAL)")
+
+
+class DigestMismatch(RuntimeError):
+    pass
+
+
+def list_remote(folder):
+    """Every entry of a cloud folder; a listing that cannot be read raises instead of coming back short."""
+    offset = 0
+    while True:
+        rows = drive("ls", folder, "--start", str(offset), "--limit", "1000")
+        if not isinstance(rows, list):
+            raise RuntimeError("无法读取网盘目录列表")
+        yield from rows
+        if len(rows) < 1000:
+            return
+        offset += len(rows)
+
+
 def check_contents(package, rows):
     expected = {rel: (sig[2], digest) for rel, sig, digest in rows}
     with subprocess.Popen(gpg() + ["--decrypt", str(package)], stdout=subprocess.PIPE,
@@ -390,7 +415,7 @@ def download(remote, name, directory, digest):
             if copy_hash(src) == digest:
                 return package
         if delay is None:
-            raise RuntimeError("网盘回下载的文件校验失败")
+            raise DigestMismatch("网盘回下载的文件校验失败")
         print(f"回下载的 {name} 校验不符，{delay} 秒后重新下载", flush=True)
         time.sleep(delay)
 
@@ -421,9 +446,11 @@ def verify(job, remote, db):
     with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
         package = download(remote, name, Path(tmp), digest)
         check_contents(package, rows)
+    ensure_pack_table(db)
     with db:
         db.executemany("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)",
                        [(rel, json.dumps(sig), sha, name, digest) for rel, sig, sha in rows])
+        db.execute("INSERT OR REPLACE INTO packs VALUES(?,?,?,?)", (name, job["size"], digest, time.time()))
     retired = STATE / ("done-" + uuid.uuid4().hex)
     job["item"].rename(retired)
     shutil.rmtree(retired)
@@ -601,7 +628,19 @@ class Pipeline:
                 db.close()
 
 
+# Packs fully downloaded and hashed in each cleanup run, as an ongoing check of cloud contents.
+PRUNE_SAMPLE = 2
+
+
 def prune(db, remote, days):
+    """Delete local originals older than days whose cloud pack is confirmed.
+
+    Each pack was downloaded and checked when it was archived. Before deleting, one cloud
+    listing confirms every affected pack still exists with its recorded size, and a few
+    randomly chosen packs are downloaded again and hashed. A pack that is missing or has
+    changed keeps its local files, which leave the index so the next run archives them again.
+    """
+    ensure_pack_table(db)
     cutoff_ns = int((time.time() - days * 86400) * 1e9)
     by_package = {}
     allow = tuple(root for _, root in roots())
@@ -617,9 +656,34 @@ def prune(db, remote, days):
                 by_package.setdefault((name, digest), []).append((path, sig, sha))
         except FileNotFoundError:
             pass
-    for (name, digest), rows in by_package.items():
+    if not by_package:
+        return
+    listing = {row["server_filename"]: row for row in list_remote(remote) if not row.get("isdir")}
+    recorded = dict(db.execute("SELECT name, size FROM packs"))
+    lost, backfill = [], []
+    for name, digest in list(by_package):
+        row, size = listing.get(name), recorded.get(name)
+        if row is None or (size is not None and row.get("size") != size):
+            lost.append(name)
+            del by_package[(name, digest)]
+        elif size is None:
+            # Packs from before sizes were recorded were checked by download when archived.
+            backfill.append((name, row.get("size"), digest))
+    with db:
+        db.executemany("INSERT OR IGNORE INTO packs VALUES(?,?,?,NULL)", backfill)
+    damaged = False
+    for name, digest in random.sample(sorted(by_package), min(PRUNE_SAMPLE, len(by_package))):
         with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
-            download(remote, name, Path(tmp), digest)
+            try:
+                download(remote, name, Path(tmp), digest)
+            except DigestMismatch:
+                # A pack that fails its hash is lost, and no original is deleted this run.
+                lost.append(name)
+                damaged = True
+    unrecoverable = forget_packs(db, lost)
+    if damaged:
+        by_package = {}
+    for (name, digest), rows in by_package.items():
         for path, sig, sha in rows:
             try:
                 with path.open("rb") as src:
@@ -629,6 +693,32 @@ def prune(db, remote, days):
             except (FileNotFoundError, PermissionError):
                 # A file the chat app holds open on Windows stays until a later run.
                 continue
+    if lost:
+        message = f"网盘中有 {len(lost)} 个包缺失或损坏，相关本机附件未清理，将在下次运行时重新归档"
+        if unrecoverable:
+            message += f"；其中 {unrecoverable} 个附件的本机原件此前已清理，无法再恢复，已记入 lost_files 表"
+        raise RuntimeError(message)
+
+
+def forget_packs(db, names):
+    """Drop lost packs from the index so their surviving originals are archived again.
+
+    Members whose local original is already gone cannot be archived again; they move to
+    lost_files instead of disappearing. Return how many such attachments were found.
+    """
+    unrecoverable = []
+    for name in names:
+        for rel, raw in db.execute("SELECT path, sig FROM files WHERE pack=?", (name,)).fetchall():
+            try:
+                alive = signature(locate(rel).lstat()) == json.loads(raw)
+            except FileNotFoundError:
+                alive = False
+            if not alive:
+                unrecoverable.append((rel, name, time.time()))
+    with db:
+        db.executemany("INSERT OR REPLACE INTO lost_files VALUES(?,?,?)", unrecoverable)
+        db.executemany("DELETE FROM files WHERE pack=?", [(name,) for name in names])
+    return len(unrecoverable)
 
 
 def backup_key(db, remote):
@@ -793,6 +883,7 @@ def main():
             with contextlib.closing(connect()) as db:
                 db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,digest TEXT)")
                 db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
+                ensure_pack_table(db)
                 rotate(db, action == "run")
         except BaseException as exc:
             report(state="failed", current=None, activities={},

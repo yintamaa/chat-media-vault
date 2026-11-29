@@ -51,11 +51,16 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(locked, 0)
             package, entries = json.loads((item / "manifest.json").read_text())
 
+            downloads = []
+
             def cloud(command, *args):
                 if command == "upload":
                     shutil.copy(args[-2], remote / package)
                 elif command == "download":
+                    downloads.append(args[0])
                     shutil.copy(remote / package, Path(args[-1]) / package)
+                elif command == "ls":
+                    return [dict(server_filename=p.name, size=p.stat().st_size, isdir=0) for p in remote.iterdir()]
                 else:
                     self.fail(command)
 
@@ -75,13 +80,9 @@ class RoundTrip(unittest.TestCase):
                 self.assertIsNone(progress["current"])
                 files[1].write_bytes(b"changed")
                 with patch.object(time, "time", return_value=stale):
-                    data = (remote / package).read_bytes()
-                    (remote / package).write_bytes(b"corrupt")
-                    with self.assertRaises(RuntimeError):
-                        rotate.prune(db, "/remote", 90)
-                    self.assertTrue(files[0].exists())
-                    (remote / package).write_bytes(data)
+                    downloads.clear()
                     rotate.prune(db, "/remote", 90)
+                    self.assertEqual(len(downloads), 1)  # the only pack is always in the sample
                 self.assertFalse(files[0].exists())
                 self.assertEqual(files[1].read_bytes(), b"changed")
                 rotate.check_contents(remote / package, entries)

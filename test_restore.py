@@ -57,3 +57,35 @@ class RestoreTest(unittest.TestCase):
             self.assertEqual(result, dict(restored=1, identical=0, conflicts=1))
             self.assertEqual(list(target.iterdir()), [])
             self.assertEqual((root / WX).stat().st_mtime_ns, 123000000000)
+
+
+class DamagedPackTest(unittest.TestCase):
+    def test_full_restore_skips_a_damaged_pack(self):
+        import subprocess
+        from unittest.mock import patch
+        good = "chat-" + "a" * 32 + ".tar.gz.gpg"
+        bad = "chat-" + "b" * 32 + ".tar.gz.gpg"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = archive(root, (QQ,))
+            listing = [dict(server_filename=n, isdir=0, server_ctime=i) for i, n in enumerate((good, bad))]
+
+            def fetch(vault, name, folder):
+                (folder / name).write_bytes(b"x")
+                return folder / name
+
+            def decrypt(src, dest, passfile, home):
+                if Path(src).name == bad:
+                    raise subprocess.CalledProcessError(2, "gpg")
+                Path(dest).write_bytes(source.read_bytes())
+
+            out = root / "out"
+            with patch.object(restore, "remote_files", return_value=listing), \
+                    patch.object(restore, "fetch", side_effect=fetch), \
+                    patch.object(restore, "decrypt", side_effect=decrypt):
+                counts = restore.restore("ChatMediaArchive-" + "0" * 16, None, out, keyfile=root / "k")
+                self.assertEqual((counts["restored"], counts["damaged"]), (1, 1))
+                self.assertEqual((out / QQ).read_bytes(), b"hello")
+                listing.pop(0)
+                with self.assertRaisesRegex(ValueError, "所有附件包"):
+                    restore.restore("ChatMediaArchive-" + "0" * 16, None, root / "out2", keyfile=root / "k")

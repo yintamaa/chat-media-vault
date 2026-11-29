@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 
 import rotate
 
@@ -24,15 +25,7 @@ VAULT_NAME = re.compile(r"ChatMediaArchive-[0-9a-f]{16}")
 
 
 def remote_files(folder):
-    offset = 0
-    while True:
-        rows = rotate.drive("ls", folder, "--start", str(offset), "--limit", "1000")
-        if not isinstance(rows, list):
-            raise ValueError("无法读取网盘目录列表")
-        yield from rows
-        if len(rows) < 1000:
-            return
-        offset += len(rows)
+    return rotate.list_remote(folder)
 
 
 def fetch(remote, name, folder):
@@ -167,6 +160,7 @@ def restore(vault, pack, destination, keyfile=None, key_version=None):
         destination.mkdir(parents=True, exist_ok=True)
     seen = set()
     total = dict(restored=0, identical=0, conflicts=0)
+    damaged = []
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="cmv-") as tmp:
         work = Path(tmp)
         home = work / "g"
@@ -188,11 +182,22 @@ def restore(vault, pack, destination, keyfile=None, key_version=None):
                 folder = Path(batch)
                 encrypted = fetch(vault, name, folder)
                 payload = folder / "payload.tar.gz"
-                decrypt(encrypted, payload, keyfile, home)
-                counts = extract(payload, destination, seen, patterns)
+                try:
+                    decrypt(encrypted, payload, keyfile, home)
+                    counts = extract(payload, destination, seen, patterns)
+                except (subprocess.CalledProcessError, tarfile.TarError, EOFError, zlib.error, ValueError) as exc:
+                    # A damaged pack, for example one superseded after a repair, must not stop the rest.
+                    damaged.append(name)
+                    print(f"{name} 无法解密或解包，已跳过：{exc}", file=sys.stderr, flush=True)
+                    continue
                 for k, v in counts.items():
                     total[k] += v
                 print(f"{name} 已恢复 {counts['restored']}，已有相同文件 {counts['identical']}，冲突 {counts['conflicts']}", flush=True)
+    if damaged and len(damaged) == len(packs):
+        raise ValueError("所有附件包都无法解密或解包，请确认恢复密钥与归档目录对应")
+    if damaged:
+        print(f"{len(damaged)} 个附件包已损坏并跳过：{'、'.join(damaged)}", file=sys.stderr)
+    total["damaged"] = len(damaged)
     return total
 
 
@@ -229,8 +234,9 @@ def interactive():
         if vault == "ChatMediaArchive-" + json.loads(config.read_text())["archive_id"]:
             key = localkey
     counts = restore(vault, None, destination, key)
-    print(f"目标目录：{destination or '微信、QQ 原目录'}；已恢复 {counts['restored']}，已有相同文件 {counts['identical']}，冲突 {counts['conflicts']}")
-    return 2 if counts["conflicts"] else 0
+    print(f"目标目录：{destination or '微信、QQ 原目录'}；已恢复 {counts['restored']}，已有相同文件 {counts['identical']}，"
+          f"冲突 {counts['conflicts']}，损坏的包 {counts['damaged']}")
+    return 2 if counts["conflicts"] or counts["damaged"] else 0
 
 
 def main():
@@ -250,7 +256,7 @@ def main():
     keys.add_argument("--key-version", help="选择指定的托管密钥版本")
     args = parser.parse_args()
     counts = restore(args.vault, args.pack, args.to, args.key, args.key_version)
-    return 2 if counts["conflicts"] else 0
+    return 2 if counts["conflicts"] or counts["damaged"] else 0
 
 
 if __name__ == "__main__":
