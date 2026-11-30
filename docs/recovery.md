@@ -66,6 +66,38 @@ VAULT="ChatMediaArchive-替换为原归档编号"
 
 恢复的内容为附件的相对路径、文件名、内容、权限位和修改时间。聊天记录数据库和登录状态不在归档内；在新装的客户端中显示历史会话，还需要对应的聊天记录。
 
+## 恢复 v2 归档
+
+v2 归档尚未启用，以下说明供启用后使用。v2 归档位于网盘「我的应用数据/bdpan/ChatMediaArchive」，同一百度账号下的所有电脑共用，按产品、账号、消息月份分目录。`restore.command` 的归档列表中会标注“v2”。
+
+```sh
+STATE="$HOME/Library/Application Support/ChatMediaArchive"
+# 全部恢复到单独目录
+/usr/bin/python3 "$STATE/restore.py" --vault ChatMediaArchive --all --to "$HOME/Downloads/chat-restored"
+# 只补回 QQ 2025 年 5 月的语音
+/usr/bin/python3 "$STATE/restore.py" --vault ChatMediaArchive --all --original --product qq --month 2025-05 --kind voice
+```
+
+- 筛选项：`--product`（`qq`、`wechat`）、`--account`（网盘中的账号目录名，如 `wxid-de72`）、`--month`（`2025-05`、`2025` 或 `undated`）、`--kind`（`image`、`video`、`file`、`voice`、`sticker`、`other`）。可以组合使用，也可以与 `--pack <包名>` 一起用。
+- 密钥：依次尝试 `--key` 指定的密钥和 `keys/` 中托管的全部密钥，每台电脑的包用各自的密钥解开。
+- 同一附件被归档过多次时，恢复最新一份。每个包先按清单核对大小和 SHA-256，再解包；不符的包跳过并在最后列出。
+- `--original` 只恢复与本机平台相同的包，其他平台的包请用 `--to` 恢复到单独目录。
+
+手动解开 v2 包只需 GnuPG：先用主密钥（`recovery.key`）解开 `.manifest`，得到 JSON 中的 `pack_key`，再用它解开同名 `.pack`：
+
+```sh
+set -o pipefail
+KEY="${KEY:-$HOME/Library/Application Support/ChatMediaArchive/recovery.key}"
+STEM="$HOME/Downloads/qq_2025-05_mac3f9a_p001"
+PACK_KEY="$(gpg --batch --pinentry-mode loopback --passphrase-file "$KEY" --decrypt "$STEM.manifest" |
+  /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["pack_key"])')"
+RESTORED="$(mktemp -d "$HOME/Downloads/chat-restore.XXXXXXXX")"
+printf '%s\n' "$PACK_KEY" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 --decrypt "$STEM.pack" |
+  /usr/bin/tar -xz -C "$RESTORED"
+```
+
+包内路径为逻辑路径（QQ 自 `nt_data/` 起，微信自 `msg/` 起）。
+
 ## 手动解开单个包
 
 从网盘下载 `.tar.gz.gpg` 包后，可独立解密到新目录。要查找某个附件所在的包，可在 `index.sqlite` 的 `files` 表中按 `path` 查询 `pack`。

@@ -83,6 +83,23 @@ def classify(rel):
     return Entry(product, account, "/".join(rest), month, kind, conversation)
 
 
+# Where each app keeps an account's attachments, per platform, relative to the app data root.
+APP_FOLDERS = {
+    ("mac", "qq"): "com.tencent.qq/Data/Library/Application Support/QQ/{account}",
+    ("mac", "wechat"): "com.tencent.xinWeChat/Data/Documents/xwechat_files/{account}",
+    ("win", "qq"): "Tencent Files/{account}/nt_qq",
+    ("win", "wechat"): "xwechat_files/{account}",
+}
+
+
+def local_rel(platform, product, account, logical):
+    """The archive path (as classify reads it) of a logical path on the given platform."""
+    parts = [account, *logical.split("/")]
+    if any(part in ("", ".", "..") or "\0" in part or "/" in part for part in parts):
+        raise ValueError("清单包含不安全的路径")
+    return APP_FOLDERS[(platform, product)].format(account=account) + "/" + logical
+
+
 def account_dir(account):
     """Cloud folder name for an account: safe characters only, long IDs partly hidden.
 

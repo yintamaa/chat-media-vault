@@ -14,7 +14,7 @@ import tempfile
 from rotate import BDPAN, GPG, STATE, WSL
 
 DEFAULT_LABEL = "io.github.yintamaa.chat-media-vault"
-SCRIPTS = ("recovery.py", "rotate.py", "restore.py", "status.py", "dashboard.py", "dashboard.html",
+SCRIPTS = ("recovery.py", "rotate.py", "restore.py", "status.py", "vaultformat.py", "dashboard.py", "dashboard.html",
            "restore.command", "authorize.command", "backup-key.command", "dashboard.command")
 RUNNER = """#!/bin/sh
 cd "$(dirname "$0")" || exit 1

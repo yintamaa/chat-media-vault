@@ -1,6 +1,6 @@
 # 归档格式 v2（草案）
 
-状态：格式已确定；格式核心已实现（`vaultformat.py`），尚未接入归档流程。记录于 2026-11-29。
+状态：格式已确定；格式核心与恢复已实现（`vaultformat.py`、`restore.py`），尚未接入归档流程。记录于 2026-11-29。
 
 ## 背景
 
@@ -76,6 +76,9 @@ ChatMediaArchive/
 - 包内成员名为逻辑路径（QQ 自 `nt_data/` 起，微信自 `msg/` 起），macOS 与 Windows 一致。
 - 月份取路径中第一个 `YYYY-MM` 段；没有时为 `undated`。类型取值：`image`、`video`、`file`、`voice`、`sticker`、`other`。
 - 设备编号为平台前缀加 4 位随机十六进制，如 `mac3f9a`；包序号 3 位，按目录内本设备已有的最大序号递增。
+- 云端根目录固定为 `ChatMediaArchive`（与 v1 的 `ChatMediaArchive-<archive_id>` 并存），同一百度账号下的设备共用。
+- 每台设备用自己的 `recovery.key` 加密清单；各设备的密钥按 v1 的命名（`recovery-key-auto-<版本>.gpg` 与 `.passphrase`）存放在 `keys/`。恢复时依次尝试本机密钥与 `keys/` 中的全部密钥，无需设备间共享主密钥。
+- 恢复到原目录只处理与本机平台相同的清单；其他平台的包用 `--to` 恢复，按其原平台的目录结构展开。
 - `FORMAT` 内容为 `{"format": 2, "app": "chat-media-vault"}`。
 - 已知根目录下结构异常的文件归入 `undated`、类型 `other`，不中断整轮归档。
 - 按 2026-11-29 本机索引试算：146,184 个附件全部可分类，分为 34 组，约 656 个包；`undated` 6,194 个。
