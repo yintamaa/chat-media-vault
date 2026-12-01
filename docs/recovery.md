@@ -68,7 +68,7 @@ VAULT="ChatMediaArchive-替换为原归档编号"
 
 ## 恢复 v2 归档
 
-v2 归档尚未启用，以下说明供启用后使用。v2 归档位于网盘「我的应用数据/bdpan/ChatMediaArchive」，同一百度账号下的所有电脑共用，按产品、账号、消息月份分目录。`restore.command` 的归档列表中会标注“v2”。
+v2 归档位于网盘「我的应用数据/bdpan/ChatMediaArchive」，同一百度账号下的所有电脑共用，按产品、账号、消息月份分目录。`restore.command` 的归档列表中会标注“v2”。
 
 ```sh
 STATE="$HOME/Library/Application Support/ChatMediaArchive"

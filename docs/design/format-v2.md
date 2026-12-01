@@ -1,6 +1,6 @@
 # 归档格式 v2（草案）
 
-状态：格式已确定；格式核心与恢复已实现（`vaultformat.py`、`restore.py`），尚未接入归档流程。记录于 2026-11-29。
+状态：已实现并接入归档流程（`vaultformat.py`、`rotate.py`、`restore.py`）；旧包删除（第 4 步）未进行。记录于 2026-11-29。
 
 ## 背景
 
@@ -79,6 +79,9 @@ ChatMediaArchive/
 - 云端根目录固定为 `ChatMediaArchive`（与 v1 的 `ChatMediaArchive-<archive_id>` 并存），同一百度账号下的设备共用。
 - 每台设备用自己的 `recovery.key` 加密清单；各设备的密钥按 v1 的命名（`recovery-key-auto-<版本>.gpg` 与 `.passphrase`）存放在 `keys/`。恢复时依次尝试本机密钥与 `keys/` 中的全部密钥，无需设备间共享主密钥。
 - 恢复到原目录只处理与本机平台相同的清单；其他平台的包用 `--to` 恢复，按其原平台的目录结构展开。
+- 设备编号保存在安装目录的 `device-id`（不放 `config.json`，避免与看板写配置相互覆盖）；`devices/<设备>.txt` 为该设备的绑定标记，首次运行后每轮回读，用于发现百度账号被切换。
+- 分配序号时跳过本机索引、本地队列和云端目录中已有的名称：bdpan 遇到同名不同内容会自动改名，重复序号会导致回读失败。
+- 索引新增 `v2_files`、`v2_packs` 两表；完成标记为 `meta.completed_v2`，未完成前每小时检查都会继续迁移。本机清理在第 4 步前仍依据 v1 的 `files` 表。
 - `FORMAT` 内容为 `{"format": 2, "app": "chat-media-vault"}`。
 - 已知根目录下结构异常的文件归入 `undated`、类型 `other`，不中断整轮归档。
 - 按 2026-11-29 本机索引试算：146,184 个附件全部可分类，分为 34 组，约 656 个包；`undated` 6,194 个。

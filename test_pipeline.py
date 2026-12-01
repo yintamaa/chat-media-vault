@@ -39,6 +39,8 @@ class Cloud:
                 self.upload_began.notify_all()
             time.sleep(self.delay)
             shutil.copy(args[0], self.root / Path(args[1]).name)
+        elif command == "ls":
+            return []  # v2 pack numbering looks for taken names; the stand-in cloud starts empty
         elif command == "download":
             if self.on_download:
                 self.on_download()
@@ -80,7 +82,7 @@ class PipelineTest(unittest.TestCase):
     def index(self):
         db = sqlite3.connect(self.state / "index.sqlite")
         try:
-            return db.execute("SELECT count(*), count(DISTINCT pack) FROM files").fetchone()
+            return db.execute("SELECT count(*), count(DISTINCT pack) FROM v2_files").fetchone()
         finally:
             db.close()
 
@@ -89,7 +91,7 @@ class PipelineTest(unittest.TestCase):
         config["concurrent_verify"] = concurrent
         (self.state / "config.json").write_text(json.dumps(config))
         with patch.object(rotate, "drive", side_effect=cloud), patch.object(rotate, "LIMIT", 2), \
-                patch.object(rotate, "prepare_remote"), patch.object(rotate, "backup_key"), \
+                patch.object(rotate, "prepare_v2"), patch.object(rotate, "backup_key"), \
                 patch.object(rotate, "candidates", side_effect=self.candidates):
             with contextlib.closing(rotate.connect()) as db:
                 db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,digest TEXT)")
@@ -105,7 +107,8 @@ class PipelineTest(unittest.TestCase):
         for concurrent in (False, True):
             with self.subTest(concurrent=concurrent):
                 with contextlib.closing(rotate.connect()) as db:
-                    db.execute("DROP TABLE IF EXISTS files")
+                    db.execute("DROP TABLE IF EXISTS v2_files")
+                    db.execute("DROP TABLE IF EXISTS v2_packs")
                 cloud = Cloud(self.tmp / "cloud", delay=0.05, hold=5.0 if concurrent else 0.05)
                 self.run_rotation(cloud, concurrent)
                 self.assertEqual(self.index(), (8, 4))
@@ -183,7 +186,8 @@ class PipelineTest(unittest.TestCase):
         self.run_rotation(cloud, True)
         self.assertEqual(self.index(), (8, 4))
         downloads = [s for s in cloud.spans if s[0] == "download"]
-        late_uploads = [s for s in cloud.spans if s[0] == "upload" and s[1] > downloads[0][2]]
+        # A v2 read-back downloads the pack and then its manifest; the first one ends with the second download.
+        late_uploads = [s for s in cloud.spans if s[0] == "upload" and s[1] > downloads[1][2]]
         # Once the first read-back has finished, no upload may run beside a read-back.
         for up in late_uploads:
             for down in downloads:

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import queue
 import random
+import re
 import secrets
 import shutil
 import sqlite3
@@ -27,6 +28,7 @@ import uuid
 
 import recovery
 import status
+import vaultformat as vf
 
 HOME = Path.home()
 WSL = recovery.WSL
@@ -53,6 +55,8 @@ WINDOWS_PATTERNS = [
 ]
 PATTERNS = WINDOWS_PATTERNS if WSL else MAC_PATTERNS
 ALL_PATTERNS = MAC_PATTERNS + WINDOWS_PATTERNS
+# Format v2 archive shared by every device of one Baidu account; see docs/design/format-v2.md.
+V2_ROOT = "ChatMediaArchive"
 
 
 @functools.lru_cache(maxsize=None)
@@ -237,7 +241,74 @@ def queue_dir():
 
 
 def queued():
-    return sorted(p for p in queue_dir().iterdir() if (p / "manifest.json").exists())
+    """Queued packs of either format: v1 items hold manifest.json, v2 items hold meta.json."""
+    return sorted(p for p in queue_dir().iterdir()
+                  if (p / "manifest.json").exists() or (p / "meta.json").exists())
+
+
+def item_size(item):
+    """Bytes a queued pack will need again when it is downloaded for verification."""
+    if (item / "meta.json").exists():
+        meta = json.loads((item / "meta.json").read_text())
+        return meta["pack_size"] + meta["manifest_size"]
+    name = json.loads((item / "manifest.json").read_text())[0]
+    return (item / name).stat().st_size
+
+
+def platform():
+    return "win" if WSL else "mac"
+
+
+def device_id():
+    """This installation's short label in v2 pack names, created once and kept beside the index."""
+    path = STATE / "device-id"
+    with contextlib.suppress(FileExistsError), path.open("x") as out:
+        out.write(vf.new_device_id(platform()) + "\n")
+    value = path.read_text().strip()
+    if not re.fullmatch(r"(mac|win)[0-9a-f]{4}", value):
+        raise RuntimeError(f"设备编号文件 {path} 内容无效")
+    return value
+
+
+def v2_gpg():
+    return vf.GPG(GPG, STATE / "gnupg", STATE / "recovery.key")
+
+
+def ensure_v2_tables(db):
+    db.execute("CREATE TABLE IF NOT EXISTS v2_files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,folder TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS v2_packs(name TEXT PRIMARY KEY,folder TEXT,size INTEGER,digest TEXT,"
+               "manifest_size INTEGER,manifest_digest TEXT,verified_at REAL)")
+
+
+class Sequencer:
+    """Hand out pack sequence numbers that are free in each cloud folder.
+
+    bdpan renames an upload whose name is taken, so a reused number would fail its read-back
+    on every run. Numbers already in the index, in the queue, or in the cloud folder are skipped.
+    """
+
+    def __init__(self, db, device):
+        self.db, self.device, self.taken = db, device, {}
+
+    def _load(self, folder):
+        names = {row[0] for row in self.db.execute("SELECT name FROM v2_packs WHERE folder=?", (folder,))}
+        for item in queued():
+            if (item / "meta.json").exists():
+                meta = json.loads((item / "meta.json").read_text())
+                if meta["folder"] == folder:
+                    names.add(meta["pack"])
+        try:
+            names.update(row["server_filename"] for row in list_remote(V2_ROOT + "/" + folder))
+        except RuntimeError:
+            pass  # a folder that does not exist yet; an unreadable one still fails safely at read-back
+        return {name.rsplit(".", 1)[0] for name in names}
+
+    def next(self, folder, product, month):
+        if folder not in self.taken:
+            self.taken[folder] = self._load(folder)
+        seq = vf.next_sequence(self.taken[folder], product, month, self.device)
+        self.taken[folder].add(vf.pack_stem(product, month, self.device, seq))
+        return seq
 
 
 def pack(batch):
@@ -294,6 +365,37 @@ def pack(batch):
     return item, locked
 
 
+def pack_v2(group, rows, sequencer, device):
+    """Seal one v2 batch into a queued pack. Return (pack folder or None, files locked by another program)."""
+    product, account, month = group
+    folder = vf.remote_folder(product, account, month)
+    seq = sequencer.next(folder, product, month)
+    name = vf.pack_stem(product, month, device, seq) + ".pack"
+    started = time.time()
+    track(name, "packing", files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows), started_at=started)
+    with tempfile.TemporaryDirectory(dir=STATE, prefix="build-") as tmp:
+        work = Path(tmp) / "item"
+        work.mkdir()
+        manifest, locked = vf.seal(group, rows, locate, signature, v2_gpg(), work, device, seq, platform())
+        if manifest is None:
+            track(name, None)
+            return None, locked
+        sigs = {rel: sig for rel, sig, _ in rows}
+        manifest_name = name[:-len(".pack")] + ".manifest"
+        meta = dict(version=2, folder=folder, pack=name, manifest=manifest_name,
+                    pack_size=manifest["pack_size"], pack_sha256=manifest["pack_sha256"],
+                    manifest_size=(work / manifest_name).stat().st_size,
+                    manifest_sha256=vf.file_hash(work / manifest_name),
+                    rows=[[f["local"], sigs[f["local"]], f["sha256"]] for f in manifest["files"]])
+        (work / "meta.json").write_text(json.dumps(meta, ensure_ascii=False))
+        timing = dict(started_at=started, pack_seconds=round(time.time() - started, 1))
+        (work / "timing.json").write_text(json.dumps(timing))
+        item = queue_dir() / f"{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
+        work.rename(item)
+    track(name, "ready", files=len(meta["rows"]), bytes=sum(sig[2] for _, sig, _ in meta["rows"]), **timing)
+    return item, locked
+
+
 # Pauses before retrying a transfer that failed for a reason other than authorisation.
 RETRY_DELAYS = (10, 30)
 
@@ -335,6 +437,48 @@ def drive(*args):
         reason = status or reply.get("code", result.returncode)
         raise DriveError(f"bdpan {args[0]} 未完成 ({reason})", status)
     return reply
+
+
+def prepare_v2(db, device):
+    with (STATE / "bind.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        bind_v2(db, device)
+
+
+def bind_v2(db, device):
+    """Create the shared v2 root on first use, then confirm it and this device's marker on every run.
+
+    The per-device marker detects a switch to another Baidu account, as the v1 marker does,
+    without devices overwriting each other's file.
+    """
+    marker = STATE / "archive-id.txt"
+    with contextlib.suppress(FileExistsError), marker.open("x") as out:
+        out.write(uuid.uuid4().hex)
+    name = device + ".txt"
+    if not db.execute("SELECT value FROM meta WHERE key='bound_v2'").fetchone():
+        drive("ls", "--limit", "1")
+        try:
+            names = {row["server_filename"] for row in list_remote(V2_ROOT)}
+        except RuntimeError:
+            drive("mkdir", V2_ROOT)
+            names = set()
+        with tempfile.TemporaryDirectory() as tmp:
+            if "FORMAT" not in names:
+                staged = Path(tmp) / "FORMAT"
+                staged.write_bytes(vf.format_marker())
+                drive("upload", str(staged), V2_ROOT + "/FORMAT")
+        drive("upload", str(marker), f"{V2_ROOT}/devices/{name}")
+    with tempfile.TemporaryDirectory() as tmp:
+        transfer("download", V2_ROOT + "/FORMAT", tmp)
+        try:
+            version = json.loads((Path(tmp) / "FORMAT").read_text()).get("format")
+        except (OSError, ValueError, AttributeError):
+            version = None
+        if version != vf.FORMAT_VERSION:
+            raise RuntimeError(f"网盘中的 {V2_ROOT} 格式版本为 {version}，与本程序不符，请先更新程序")
+        download(V2_ROOT + "/devices", name, Path(tmp), hashlib.sha256(marker.read_bytes()).hexdigest())
+    with db:
+        db.execute("INSERT OR IGNORE INTO meta VALUES('bound_v2','1')")
 
 
 def prepare_remote(db, remote):
@@ -420,22 +564,72 @@ def download(remote, name, directory, digest):
         time.sleep(delay)
 
 
-def upload(item, remote):
-    name, rows = json.loads((item / "manifest.json").read_text())
+def job_entry(item, name, rows, began):
     try:
         timing = json.loads((item / "timing.json").read_text())
     except (OSError, ValueError):
         timing = {}  # packs from earlier versions have no packing time
+    return dict(name=name, files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows),
+                started_at=timing.get("started_at", began), pack_seconds=timing.get("pack_seconds"))
+
+
+def upload_item(item, remote):
+    return upload_v2(item) if (item / "meta.json").exists() else upload(item, remote)
+
+
+def verify_job(job, remote, db):
+    return verify_v2(job, db) if job.get("meta") else verify(job, remote, db)
+
+
+def upload(item, remote):
+    name, rows = json.loads((item / "manifest.json").read_text())
     with (item / name).open("rb") as src:
         digest = copy_hash(src)
     began = time.time()
     job = dict(item=item, name=name, rows=rows, digest=digest, size=(item / name).stat().st_size,
-               entry=dict(name=name, files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows),
-                          started_at=timing.get("started_at", began), pack_seconds=timing.get("pack_seconds")))
+               entry=job_entry(item, name, rows, began))
     track(name, "uploading", **job["entry"])
     transfer("upload", str(item / name), remote + "/" + name)
     job["entry"]["upload_seconds"] = round(time.time() - began, 1)
     return job
+
+
+def upload_v2(item):
+    meta = json.loads((item / "meta.json").read_text())
+    began = time.time()
+    job = dict(item=item, name=meta["pack"], rows=meta["rows"], meta=meta,
+               size=meta["pack_size"] + meta["manifest_size"], entry=job_entry(item, meta["pack"], meta["rows"], began))
+    track(meta["pack"], "uploading", **job["entry"])
+    folder = V2_ROOT + "/" + meta["folder"]
+    # The pack goes first, so a manifest in the cloud always has its pack beside it.
+    transfer("upload", str(item / meta["pack"]), folder + "/" + meta["pack"])
+    transfer("upload", str(item / meta["manifest"]), folder + "/" + meta["manifest"])
+    job["entry"]["upload_seconds"] = round(time.time() - began, 1)
+    return job
+
+
+def verify_v2(job, db):
+    """Read a v2 pack and its manifest back, open the manifest, check every member, then index it."""
+    meta, name = job["meta"], job["name"]
+    folder = V2_ROOT + "/" + meta["folder"]
+    began = time.time()
+    track(name, "verifying", **job["entry"])
+    with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+        package = download(folder, meta["pack"], Path(tmp), meta["pack_sha256"])
+        sealed = download(folder, meta["manifest"], Path(tmp), meta["manifest_sha256"])
+        gpg = v2_gpg()
+        manifest = gpg.open_manifest(sealed)
+        if manifest["pack"] != meta["pack"] or manifest["pack_sha256"] != meta["pack_sha256"]:
+            raise RuntimeError(f"云端清单 {meta['manifest']} 与本地记录不符")
+        vf.check_pack(package, manifest, gpg)
+    ensure_v2_tables(db)
+    with db:
+        db.executemany("INSERT OR REPLACE INTO v2_files VALUES(?,?,?,?,?)",
+                       [(rel, json.dumps(sig), sha, name, meta["folder"]) for rel, sig, sha in meta["rows"]])
+        db.execute("INSERT OR REPLACE INTO v2_packs VALUES(?,?,?,?,?,?,?)",
+                   (name, meta["folder"], meta["pack_size"], meta["pack_sha256"], meta["manifest_size"],
+                    meta["manifest_sha256"], time.time()))
+    finish_job(job, began)
 
 
 def verify(job, remote, db):
@@ -451,6 +645,12 @@ def verify(job, remote, db):
         db.executemany("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)",
                        [(rel, json.dumps(sig), sha, name, digest) for rel, sig, sha in rows])
         db.execute("INSERT OR REPLACE INTO packs VALUES(?,?,?,?)", (name, job["size"], digest, time.time()))
+    finish_job(job, began)
+
+
+def finish_job(job, began):
+    """Retire a verified queue item and record it on the dashboard."""
+    name, rows = job["name"], job["rows"]
     retired = STATE / ("done-" + uuid.uuid4().hex)
     job["item"].rename(retired)
     shutil.rmtree(retired)
@@ -471,7 +671,7 @@ def verify(job, remote, db):
 def finish(db, remote):
     """Upload and verify every queued pack in turn on the calling thread."""
     for item in queued():
-        verify(upload(item, remote), remote, db)
+        verify_job(upload_item(item, remote), remote, db)
 
 
 def connect():
@@ -536,9 +736,9 @@ class Pipeline:
             self.stop.wait(1)
 
     def submit(self, item):
-        name = json.loads((item / "manifest.json").read_text())[0]
+        size = item_size(item)
         with self.lock:
-            self.inflight += (item / name).stat().st_size
+            self.inflight += size
         self._put(self.ready, item)
         self.check()
 
@@ -583,7 +783,7 @@ class Pipeline:
 
     def _verified(self, job, db):
         try:
-            verify(job, self.remote, db)
+            verify_job(job, self.remote, db)
             with self.lock:
                 self.inflight -= job["size"]
         finally:
@@ -598,7 +798,7 @@ class Pipeline:
                 item = self._get(self.ready)
                 if item is DONE:
                     break
-                job = upload(item, self.remote)
+                job = upload_item(item, self.remote)
                 job["done"] = threading.Event()
                 track(job["name"], "uploaded")  # done uploading, waiting for the verifier
                 if not self._put(self.uploaded, job):
@@ -732,8 +932,8 @@ def backup_key(db, remote):
     print(f"密钥已从网盘取回并通过解密校验：{path}", flush=True)
 
 
-def archived(db, rel, sig):
-    row = db.execute("SELECT sig FROM files WHERE path=?", (rel,)).fetchone()
+def archived(db, rel, sig, table="files"):
+    row = db.execute(f"SELECT sig FROM {table} WHERE path=?", (rel,)).fetchone()
     return bool(row) and json.loads(row[0]) == sig
 
 
@@ -742,7 +942,8 @@ def rotate(db, force):
     days = config["local_retention_days"]
     if days is not None and (type(days) is not int or days < 7):
         raise ValueError("local_retention_days 应为 null 或至少 7 天")
-    last = db.execute("SELECT value FROM meta WHERE key='completed'").fetchone()
+    # The v2 migration re-archives everything; until a v2 run completes, hourly checks resume it.
+    last = db.execute("SELECT value FROM meta WHERE key='completed_v2'").fetchone()
     if not force and last and time.time() - float(last[0]) < WEEK:
         print("本周归档已完成")
         if load_status().get("state") != "idle":
@@ -754,9 +955,11 @@ def rotate(db, force):
         raise ValueError("concurrent_verify 应为 true 或 false")
     report(state="running", phase="binding", run_started_at=time.time(), current=None, error=None,
            activities={}, run=dict(packs=0, files=0, bytes=0, deferred=0), scan=None)
-    prepare_remote(db, remote)
+    ensure_v2_tables(db)
+    device = device_id()
+    prepare_v2(db, device)
     report(phase="key-backup")
-    backup_key(db, remote)
+    backup_key(db, V2_ROOT + "/keys")
     if not list(roots()):
         if WSL:
             raise RuntimeError(f"未能读取 QQ 或微信附件目录。请确认本机存在附件，或在 {STATE / 'windows.json'} 中修改数据目录。")
@@ -776,7 +979,7 @@ def rotate(db, force):
     for rel, sig in candidates():
         totals["files"] += 1
         totals["bytes"] += sig[2]
-        if not archived(db, rel, sig):
+        if not archived(db, rel, sig, "v2_files"):
             totals["pending_files"] += 1
             totals["pending_bytes"] += sig[2]
     # A pack resumed before the scan is already excluded from pending; record the baseline.
@@ -784,30 +987,29 @@ def rotate(db, force):
     report(scan=dict(totals, at=time.time(), run_files=run.get("files", 0), run_bytes=run.get("bytes", 0)))
     pipeline = Pipeline(remote)
     try:
-        batch, size, deferred = [], 0, 0
+        deferred = 0
+        sequencer = Sequencer(db, device)
+        batcher = vf.Batcher(BATCH, LIMIT)
 
-        def flush():
-            item, locked = pack(batch)
+        def flush(group, rows):
+            item, locked = pack_v2(group, rows, sequencer, device)
             if item is not None:
                 pipeline.submit(item)
             return locked
 
         for rel, sig in candidates():
             pipeline.check()
-            if archived(db, rel, sig):
+            if archived(db, rel, sig, "v2_files"):
                 continue
-            if batch and (size + sig[2] > BATCH or len(batch) >= LIMIT):
-                deferred += flush()
-                batch, size = [], 0
             # A large single attachment gets its own pack if two copies fit on disk,
             # beside the read-back copies that packs still in flight will download.
             if not pipeline.room_for(2.2 * (max(BATCH, sig[2]) + MIB) + 512 * MIB):
                 deferred += 1
                 continue
-            batch.append((rel, sig))
-            size += sig[2]
-        if batch:
-            deferred += flush()
+            for group, rows in batcher.add(rel, sig):
+                deferred += flush(group, rows)
+        for group, rows in batcher.drain():
+            deferred += flush(group, rows)
         pipeline.close()
     except BaseException:
         pipeline.abort()
@@ -820,7 +1022,7 @@ def rotate(db, force):
         report(run=dict(run, deferred=deferred))
         raise RuntimeError(f"{deferred} 个附件因临时空间不足或文件被占用，等待重试")
     with db:
-        db.execute("INSERT OR REPLACE INTO meta VALUES('completed',?)", (str(time.time()),))
+        db.execute("INSERT OR REPLACE INTO meta VALUES('completed_v2',?)", (str(time.time()),))
     report(state="idle", phase="done", current=None)
 
 
@@ -846,12 +1048,10 @@ def main():
         print(recovery.show_password(STATE, config["archive_id"]).decode())
         return
     if action == "backup-key":
-        config = json.loads((STATE / "config.json").read_text())
-        remote = "ChatMediaArchive-" + config["archive_id"]
         with contextlib.closing(connect()) as db:
             db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
-            prepare_remote(db, remote)
-            backup_key(db, remote)
+            prepare_v2(db, device_id())
+            backup_key(db, V2_ROOT + "/keys")
         return
     with (STATE / "lock").open("a") as lock:
         # The dashboard probes this lock for an instant; a brief retry keeps that from skipping a run.

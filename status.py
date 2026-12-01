@@ -74,14 +74,18 @@ def index_totals(state):
         try:
             tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             files = size = packs = 0
-            if "files" in tables:
+            # Once the v2 migration has started, totals and the schedule describe the v2 archive.
+            v2 = "v2_files" in tables
+            table = "v2_files" if v2 else "files"
+            if table in tables:
                 # One aggregate statement keeps the read lock short while the worker commits.
                 files, packs, size = db.execute(
-                    "SELECT count(*), count(DISTINCT pack), coalesce(sum(json_extract(sig, '$[2]')), 0) FROM files"
-                ).fetchone()
+                    "SELECT count(*), count(DISTINCT pack), coalesce(sum(json_extract(sig, '$[2]')), 0) "
+                    f"FROM {table}").fetchone()
             row = None
             if "meta" in tables:
-                row = db.execute("SELECT value FROM meta WHERE key='completed'").fetchone()
+                key_name = "completed_v2" if v2 else "completed"
+                row = db.execute("SELECT value FROM meta WHERE key=?", (key_name,)).fetchone()
         finally:
             db.close()
         _index_cache.update(key=key, totals=dict(packs=packs, files=files, bytes=size),
