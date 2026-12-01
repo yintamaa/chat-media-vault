@@ -435,7 +435,10 @@ def drive(*args):
         data = reply.get("data") or {}
         status = data.get("status") if isinstance(data, dict) else None
         reason = status or reply.get("code", result.returncode)
-        raise DriveError(f"bdpan {args[0]} 未完成 ({reason})", status)
+        detail = reply.get("error") or reply.get("message")
+        # bdpan's own text (for example a missing path) is what tells one failure from another.
+        message = f"bdpan {args[0]} 未完成 ({reason})" + (f"：{detail}" if isinstance(detail, str) and detail else "")
+        raise DriveError(message, status)
     return reply
 
 
