@@ -79,6 +79,17 @@ def locate(rel):
     return source_root(rel.split("/", 1)[0]) / rel
 
 
+def interrupted_retry(call, attempts=5):
+    """Run call(), retrying the EINTR macOS can return when reading another app's container."""
+    for attempt in range(attempts):
+        try:
+            return call()
+        except InterruptedError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
 def roots():
     # glob silently skips privacy-denied directories. A partial scan must not mark the week complete.
     groups = {}
@@ -88,7 +99,7 @@ def roots():
         groups.setdefault((base, base / prefix), []).append(suffix)
     for (base, parent), suffixes in groups.items():
         try:
-            accounts = list(parent.iterdir())
+            accounts = interrupted_retry(lambda: list(parent.iterdir()))
         except FileNotFoundError:
             continue
         except PermissionError as exc:
@@ -100,7 +111,7 @@ def roots():
             for suffix in suffixes:
                 root = account / suffix
                 try:
-                    st = root.stat()
+                    st = interrupted_retry(root.stat)
                 except FileNotFoundError:
                     continue
                 if stat.S_ISDIR(st.st_mode) and root.resolve() == root:
@@ -117,15 +128,10 @@ def walk(root, attempts=5):
     pending = [root]
     while pending:
         directory = pending.pop()
-        for attempt in range(attempts):
-            try:
-                with os.scandir(directory) as it:
-                    entries = list(it)
-                break
-            except InterruptedError:
-                if attempt == attempts - 1:
-                    raise
-                time.sleep(0.1 * (attempt + 1))
+        def read(directory=directory):
+            with os.scandir(directory) as it:
+                return list(it)
+        entries = interrupted_retry(read, attempts)
         names = []
         for entry in entries:
             if entry.is_dir(follow_symlinks=False):

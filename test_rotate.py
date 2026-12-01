@@ -89,5 +89,24 @@ class RoundTrip(unittest.TestCase):
             db.close()
 
 
+class InterruptedReadTest(unittest.TestCase):
+    def test_listing_account_folders_retries_an_interrupted_read(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(rotate, "BASE", Path(tmp).resolve()), \
+                patch.object(rotate, "WSL", False), patch.object(rotate, "PATTERNS", rotate.MAC_PATTERNS):
+            folder = Path(tmp).resolve() / rotate.PATTERNS[0].replace("*", "account")
+            folder.mkdir(parents=True)
+            real, calls = Path.iterdir, []
+
+            def flaky(path):
+                calls.append(path)
+                if len(calls) == 1:
+                    raise InterruptedError(4, "Interrupted system call")
+                return real(path)
+
+            with patch.object(Path, "iterdir", flaky):
+                self.assertIn(folder, [root for _, root in rotate.roots()])
+            self.assertGreaterEqual(len(calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
