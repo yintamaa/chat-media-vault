@@ -280,10 +280,25 @@ def v2_gpg():
     return vf.GPG(GPG, STATE / "gnupg", STATE / "recovery.key")
 
 
+# Accounts whose files are archived but never deleted locally: QQ's shared "global" folder
+# holds the app's own resources (system emoji and the like), not chat attachments.
+KEEP_LOCAL = {("qq", "global")}
+
+
 def ensure_v2_tables(db):
+    """Create the v2 index. Pack names repeat across account folders, so a pack is (folder, name)."""
     db.execute("CREATE TABLE IF NOT EXISTS v2_files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,folder TEXT)")
-    db.execute("CREATE TABLE IF NOT EXISTS v2_packs(name TEXT PRIMARY KEY,folder TEXT,size INTEGER,digest TEXT,"
-               "manifest_size INTEGER,manifest_digest TEXT,verified_at REAL)")
+    columns = "name TEXT,folder TEXT,size INTEGER,digest TEXT,manifest_size INTEGER,manifest_digest TEXT,verified_at REAL"
+    old = db.execute("SELECT sql FROM sqlite_master WHERE name='v2_packs'").fetchone()
+    if old and "PRIMARY KEY(folder,name)" not in old[0]:
+        # The first v2 index keyed packs by name alone, so same-named packs overwrote each other.
+        with db:
+            db.execute("ALTER TABLE v2_packs RENAME TO v2_packs_by_name")
+            db.execute(f"CREATE TABLE v2_packs({columns},PRIMARY KEY(folder,name))")
+            db.execute("INSERT INTO v2_packs SELECT name,folder,size,digest,manifest_size,manifest_digest,verified_at "
+                       "FROM v2_packs_by_name")
+            db.execute("DROP TABLE v2_packs_by_name")
+    db.execute(f"CREATE TABLE IF NOT EXISTS v2_packs({columns},PRIMARY KEY(folder,name))")
 
 
 class Sequencer:
@@ -867,6 +882,9 @@ def removable(rel, sig, cutoff_ns, allow):
     """The local path of an archived file old enough to clean up, or None."""
     if max(sig[3:]) >= cutoff_ns:
         return None
+    entry = vf.classify(rel)
+    if (entry.product, entry.account) in KEEP_LOCAL:
+        return None
     path = locate(rel)
     if not any(r in path.parents for r in allow) or path.resolve() != path:
         return None
@@ -928,26 +946,26 @@ def prune_v2(db, days):
             pass
     if not by_pack:
         return
-    recorded = {name: (size, digest, msize) for name, size, digest, msize in
-                db.execute("SELECT name, size, digest, manifest_size FROM v2_packs")}
+    recorded = {(name, folder): (size, digest, msize) for name, folder, size, digest, msize in
+                db.execute("SELECT name, folder, size, digest, manifest_size FROM v2_packs")}
     listings, lost = {}, []
     for name, folder in list(by_pack):
         if folder not in listings:
             listings[folder] = {row["server_filename"]: row.get("size") for row in list_remote(V2_ROOT + "/" + folder)
                                 if not row.get("isdir")}
-        size, _, msize = recorded.get(name, (None, None, None))
+        size, _, msize = recorded.get((name, folder), (None, None, None))
         manifest = name[:-len(".pack")] + ".manifest"
         listing = listings[folder]
         if size is None or listing.get(name) != size or listing.get(manifest) != msize:
-            lost.append(name)
+            lost.append((name, folder))
             del by_pack[(name, folder)]
     damaged = False
     for name, folder in random.sample(sorted(by_pack), min(PRUNE_SAMPLE, len(by_pack))):
         with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
             try:
-                download(V2_ROOT + "/" + folder, name, Path(tmp), recorded[name][1])
+                download(V2_ROOT + "/" + folder, name, Path(tmp), recorded[(name, folder)][1])
             except DigestMismatch:
-                lost.append(name)  # a pack that fails its hash is lost, and no original is deleted this run
+                lost.append((name, folder))  # a pack that fails its hash is lost; no original is deleted this run
                 damaged = True
     unrecoverable = forget_v2_packs(db, lost)
     files = size = 0
@@ -967,11 +985,14 @@ def prune_v2(db, days):
         raise RuntimeError(message)
 
 
-def forget_v2_packs(db, names):
-    """Drop lost v2 packs from the index so surviving originals are archived again; count the unrecoverable."""
+def forget_v2_packs(db, packs):
+    """Drop lost (name, folder) packs from the index so surviving originals are archived again.
+
+    Return how many of their attachments have no local original left.
+    """
     unrecoverable = []
-    for name in names:
-        for rel, raw in db.execute("SELECT path, sig FROM v2_files WHERE pack=?", (name,)).fetchall():
+    for name, folder in packs:
+        for rel, raw in db.execute("SELECT path, sig FROM v2_files WHERE pack=? AND folder=?", (name, folder)).fetchall():
             try:
                 alive = signature(locate(rel).lstat()) == json.loads(raw)
             except FileNotFoundError:
@@ -981,9 +1002,59 @@ def forget_v2_packs(db, names):
     ensure_pack_table(db)
     with db:
         db.executemany("INSERT OR REPLACE INTO lost_files VALUES(?,?,?)", unrecoverable)
-        db.executemany("DELETE FROM v2_files WHERE pack=?", [(name,) for name in names])
-        db.executemany("DELETE FROM v2_packs WHERE name=?", [(name,) for name in names])
+        db.executemany("DELETE FROM v2_files WHERE pack=? AND folder=?", packs)
+        db.executemany("DELETE FROM v2_packs WHERE name=? AND folder=?", packs)
     return len(unrecoverable)
+
+
+def reindex_v2(db):
+    """Add index entries for cloud v2 packs of this device that the index does not know.
+
+    Each manifest is opened and its pack's listed size checked; attachments whose local
+    original still matches the recorded hash are indexed with their current signature, so
+    they are neither archived again nor left out of cleanup. Return (packs, files) added.
+    """
+    ensure_v2_tables(db)
+    known = set(db.execute("SELECT folder, name FROM v2_packs"))
+    gpg, device, added_packs, added_files = v2_gpg(), device_id(), 0, 0
+
+    def subfolders(path):
+        return sorted(r["server_filename"] for r in list_remote(V2_ROOT + "/" + path) if r.get("isdir"))
+
+    for product in subfolders("data"):
+        for account in subfolders(f"data/{product}"):
+            for month in subfolders(f"data/{product}/{account}"):
+                folder = f"data/{product}/{account}/{month}"
+                rows = {r["server_filename"]: r.get("size") for r in list_remote(V2_ROOT + "/" + folder)
+                        if not r.get("isdir")}
+                for name in sorted(rows):
+                    manifest_name = name[:-len(".pack")] + ".manifest"
+                    if (not name.endswith(".pack") or manifest_name not in rows or (folder, name) in known
+                            or f"_{device}_p" not in name):
+                        continue
+                    with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+                        transfer("download", f"{V2_ROOT}/{folder}/{manifest_name}", tmp)
+                        sealed = Path(tmp) / manifest_name
+                        manifest = gpg.open_manifest(sealed)
+                        manifest_digest = vf.file_hash(sealed)
+                    if manifest["pack"] != name or manifest["pack_size"] != rows[name]:
+                        raise RuntimeError(f"{folder}/{name} 与其清单不符，未加入索引")
+                    entries = []
+                    for f in manifest["files"]:
+                        path = locate(f["local"])
+                        try:
+                            if path.resolve() == path and vf.file_hash(path) == f["sha256"]:
+                                entries.append((f["local"], json.dumps(signature(path.lstat())), f["sha256"], name, folder))
+                        except (FileNotFoundError, PermissionError):
+                            pass
+                    with db:
+                        db.executemany("INSERT OR REPLACE INTO v2_files VALUES(?,?,?,?,?)", entries)
+                        db.execute("INSERT OR REPLACE INTO v2_packs VALUES(?,?,?,?,?,?,NULL)",
+                                   (name, folder, manifest["pack_size"], manifest["pack_sha256"], rows[manifest_name],
+                                    manifest_digest))
+                    added_packs += 1
+                    added_files += len(entries)
+    return added_packs, added_files
 
 
 def prune(db, remote, days):
@@ -1183,7 +1254,7 @@ def rotate(db, force):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["init", "scan", "run", "scheduled", "backup-key", "show-passphrase",
-                                           "status"])
+                                           "status", "reindex"])
     action = parser.parse_args().action
     os.umask(0o077)
     if action == "status":
@@ -1238,6 +1309,10 @@ def main():
                 db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,digest TEXT)")
                 db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
                 ensure_pack_table(db)
+                if action == "reindex":
+                    packs, files = reindex_v2(db)
+                    print(f"已从网盘清单补回 {packs} 个包、{files} 个本机附件的索引", flush=True)
+                    return
                 rotate(db, action == "run")
         except BaseException as exc:
             report(state="failed", current=None, activities={},

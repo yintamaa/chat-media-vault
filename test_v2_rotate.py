@@ -279,5 +279,56 @@ class V2CleanupTest(V2Harness):
         self.assertEqual(self.query("SELECT count(*) FROM v2_files WHERE pack LIKE 'qq_2025-06_%'"), [(0,)])
 
 
+class SameNamesTest(V2Harness):
+    """Pack names repeat across account folders (every QQ account has an undated folder)."""
+
+    def fixtures(self):
+        own = self.qq("Emoji/marketface/1/a.png")
+        shared = "com.tencent.qq/Data/Library/Application Support/QQ/global/nt_data/Emoji/emoji-resource/s.png"
+        self.write(own, b"sticker the user received")
+        self.write(shared, b"qq's own resource")
+        return own, shared
+
+    def test_same_named_packs_in_two_folders_are_both_indexed_and_cleaned_correctly(self):
+        own, shared = self.fixtures()
+        self.run_rotation()
+        names = self.query("SELECT folder, name FROM v2_packs ORDER BY folder")
+        self.assertEqual([n for _, n in names], [names[0][1]] * 2)  # one name, two folders
+        self.assertEqual([f for f, _ in names], ["data/qq/global/undated", "data/qq/nt_q-cdef/undated"])
+        self.run_rotation(retention=30, days_later=100)  # the sweep must not mistake one folder's pack for the other's
+        self.assertFalse((self.base / own).exists())
+        self.assertTrue((self.base / shared).exists(), "QQ's global resources are never deleted locally")
+        self.assertEqual(self.query("SELECT count(*) FROM v2_files"), [(2,)])
+
+    def test_per_pack_cleanup_also_keeps_qq_global(self):
+        own, shared = self.fixtures()
+        self.run_rotation(retention=30, days_later=100)
+        self.assertEqual(((self.base / own).exists(), (self.base / shared).exists()), (False, True))
+
+    def test_an_index_keyed_by_name_alone_is_migrated(self):
+        with contextlib.closing(sqlite3.connect(self.state / "index.sqlite")) as db:
+            db.execute("CREATE TABLE v2_packs(name TEXT PRIMARY KEY,folder TEXT,size INTEGER,digest TEXT,"
+                       "manifest_size INTEGER,manifest_digest TEXT,verified_at REAL)")
+            db.execute("INSERT INTO v2_packs VALUES('qq_undated_mac0001_p001.pack','data/qq/a/undated',1,'d',2,'m',3)")
+            db.commit()
+            rotate.ensure_v2_tables(db)
+            db.execute("INSERT INTO v2_packs VALUES('qq_undated_mac0001_p001.pack','data/qq/b/undated',4,'e',5,'n',6)")
+            self.assertEqual(db.execute("SELECT folder FROM v2_packs ORDER BY folder").fetchall(),
+                             [("data/qq/a/undated",), ("data/qq/b/undated",)])
+
+    def test_reindex_restores_entries_from_cloud_manifests(self):
+        own, shared = self.fixtures()
+        self.run_rotation()
+        with contextlib.closing(sqlite3.connect(self.state / "index.sqlite")) as db, db:
+            db.execute("DELETE FROM v2_files")
+            db.execute("DELETE FROM v2_packs")
+        with patch.object(rotate, "drive", side_effect=self.drive), contextlib.closing(rotate.connect()) as db:
+            self.assertEqual(rotate.reindex_v2(db), (2, 2))
+            self.assertEqual(rotate.reindex_v2(db), (0, 0))  # nothing left to add
+        uploads = len(self.drive.uploads)
+        self.run_rotation()
+        self.assertEqual(len(self.drive.uploads), uploads, "reindexed files are not archived again")
+
+
 if __name__ == "__main__":
     unittest.main()

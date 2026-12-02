@@ -79,8 +79,10 @@ def index_totals(state):
             table = "v2_files" if v2 else "files"
             if table in tables:
                 # One aggregate statement keeps the read lock short while the worker commits.
+                # v2 pack names repeat across account folders, so a pack is counted by folder and name.
+                pack = "folder || '/' || pack" if v2 else "pack"
                 files, packs, size = db.execute(
-                    "SELECT count(*), count(DISTINCT pack), coalesce(sum(json_extract(sig, '$[2]')), 0) "
+                    f"SELECT count(*), count(DISTINCT {pack}), coalesce(sum(json_extract(sig, '$[2]')), 0) "
                     f"FROM {table}").fetchone()
             row = None
             if "meta" in tables:
