@@ -716,9 +716,11 @@ class Pipeline:
     takes effect without restarting the run.
     """
 
-    def __init__(self, remote, concurrent_verify=None):
+    def __init__(self, remote, concurrent_verify=None, retention_days=None):
         self.remote = remote
         self.concurrent = concurrent_verify
+        # With local cleanup on, each v2 pack's old originals go as soon as its read-back passes.
+        self.retention_days = retention_days
         self.ready = queue.Queue(maxsize=1)
         self.uploaded = queue.Queue(maxsize=1)
         self.stop = threading.Event()
@@ -798,6 +800,8 @@ class Pipeline:
     def _verified(self, job, db):
         try:
             verify_job(job, self.remote, db)
+            if self.retention_days is not None and job.get("meta"):
+                clean_verified(job, self.retention_days)
             with self.lock:
                 self.inflight -= job["size"]
         finally:
@@ -844,6 +848,142 @@ class Pipeline:
 
 # Packs fully downloaded and hashed in each cleanup run, as an ongoing check of cloud contents.
 PRUNE_SAMPLE = 2
+
+
+def delete_original(path, sig, sha):
+    """Delete one local original only if it is still exactly the archived file. Return whether it was deleted."""
+    try:
+        with path.open("rb") as src:
+            if signature(os.fstat(src.fileno())) == sig and copy_hash(src) == sha:
+                if signature(path.lstat()) == sig:
+                    path.unlink()
+                    return True
+    except (FileNotFoundError, PermissionError):
+        pass  # a file the chat app holds open on Windows stays until a later run
+    return False
+
+
+def removable(rel, sig, cutoff_ns, allow):
+    """The local path of an archived file old enough to clean up, or None."""
+    if max(sig[3:]) >= cutoff_ns:
+        return None
+    path = locate(rel)
+    if not any(r in path.parents for r in allow) or path.resolve() != path:
+        return None
+    return path
+
+
+def record_cleanup(files, size):
+    if not files:
+        return
+
+    def change(data):
+        run = data.get("run") or {}
+        run.update(cleaned_files=run.get("cleaned_files", 0) + files,
+                   cleaned_bytes=run.get("cleaned_bytes", 0) + size)
+        data["run"] = run
+    update_status(change)
+
+
+def clean_verified(job, days):
+    """Delete the old originals of a v2 pack whose read-back has just passed.
+
+    The pack was downloaded and every member compared moments ago, so no further cloud
+    check is needed; each original must still match the archived size, times and hash.
+    """
+    cutoff_ns = int((time.time() - days * 86400) * 1e9)
+    allow = tuple(root for _, root in roots())
+    files = size = 0
+    for rel, sig, sha in job["rows"]:
+        path = removable(rel, sig, cutoff_ns, allow)
+        if path and delete_original(path, sig, sha):
+            files += 1
+            size += sig[2]
+    record_cleanup(files, size)
+    if files:
+        print(f"已清理 {job['name']} 中 {files} 个本机原件，{size / 1e6:.1f} MB", flush=True)
+
+
+def prune_v2(db, days):
+    """Delete local originals older than days that earlier runs archived in v2.
+
+    Before deleting, one listing of each affected cloud folder confirms every pack and its
+    manifest still exist with the recorded sizes, and a few randomly chosen packs are
+    downloaded again and hashed. A pack that is missing or changed keeps its local files,
+    which leave the index so the next run archives them again.
+    """
+    ensure_v2_tables(db)
+    cutoff_ns = int((time.time() - days * 86400) * 1e9)
+    allow = tuple(root for _, root in roots())
+    by_pack = {}
+    for rel, raw, sha, name, folder in db.execute("SELECT * FROM v2_files"):
+        sig = json.loads(raw)
+        path = removable(rel, sig, cutoff_ns, allow)
+        if path is None:
+            continue
+        try:
+            if signature(path.lstat()) == sig:
+                by_pack.setdefault((name, folder), []).append((path, sig, sha))
+        except FileNotFoundError:
+            pass
+    if not by_pack:
+        return
+    recorded = {name: (size, digest, msize) for name, size, digest, msize in
+                db.execute("SELECT name, size, digest, manifest_size FROM v2_packs")}
+    listings, lost = {}, []
+    for name, folder in list(by_pack):
+        if folder not in listings:
+            listings[folder] = {row["server_filename"]: row.get("size") for row in list_remote(V2_ROOT + "/" + folder)
+                                if not row.get("isdir")}
+        size, _, msize = recorded.get(name, (None, None, None))
+        manifest = name[:-len(".pack")] + ".manifest"
+        listing = listings[folder]
+        if size is None or listing.get(name) != size or listing.get(manifest) != msize:
+            lost.append(name)
+            del by_pack[(name, folder)]
+    damaged = False
+    for name, folder in random.sample(sorted(by_pack), min(PRUNE_SAMPLE, len(by_pack))):
+        with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+            try:
+                download(V2_ROOT + "/" + folder, name, Path(tmp), recorded[name][1])
+            except DigestMismatch:
+                lost.append(name)  # a pack that fails its hash is lost, and no original is deleted this run
+                damaged = True
+    unrecoverable = forget_v2_packs(db, lost)
+    files = size = 0
+    if not damaged:
+        for rows in by_pack.values():
+            for path, sig, sha in rows:
+                if delete_original(path, sig, sha):
+                    files += 1
+                    size += sig[2]
+    record_cleanup(files, size)
+    if files:
+        print(f"已清理 {files} 个早先归档的本机原件，{size / 1e9:.2f} GB", flush=True)
+    if lost:
+        message = f"网盘中有 {len(lost)} 个包或清单缺失、损坏，相关本机附件未清理，将在下次运行时重新归档"
+        if unrecoverable:
+            message += f"；其中 {unrecoverable} 个附件的本机原件此前已清理，无法再恢复，已记入 lost_files 表"
+        raise RuntimeError(message)
+
+
+def forget_v2_packs(db, names):
+    """Drop lost v2 packs from the index so surviving originals are archived again; count the unrecoverable."""
+    unrecoverable = []
+    for name in names:
+        for rel, raw in db.execute("SELECT path, sig FROM v2_files WHERE pack=?", (name,)).fetchall():
+            try:
+                alive = signature(locate(rel).lstat()) == json.loads(raw)
+            except FileNotFoundError:
+                alive = False
+            if not alive:
+                unrecoverable.append((rel, name, time.time()))
+    ensure_pack_table(db)
+    with db:
+        db.executemany("INSERT OR REPLACE INTO lost_files VALUES(?,?,?)", unrecoverable)
+        db.executemany("DELETE FROM v2_files WHERE pack=?", [(name,) for name in names])
+        db.executemany("DELETE FROM v2_packs WHERE name=?", [(name,) for name in names])
+    return len(unrecoverable)
 
 
 def prune(db, remote, days):
@@ -979,7 +1119,7 @@ def rotate(db, force):
             raise RuntimeError(f"未能读取 QQ 或微信附件目录。请确认本机存在附件，或在 {STATE / 'windows.json'} 中修改数据目录。")
         raise RuntimeError("未能读取 QQ 或微信附件目录。请在 macOS 的其他应用数据访问提示中允许 Chat Media Vault，并确认本机存在附件。")
     # Finish packs left by an interrupted run before scanning, so none of their files is packed twice.
-    leftovers = Pipeline(remote)
+    leftovers = Pipeline(remote, retention_days=days)
     try:
         for item in queued():
             leftovers.submit(item)
@@ -999,7 +1139,7 @@ def rotate(db, force):
     # A pack resumed before the scan is already excluded from pending; record the baseline.
     run = load_status().get("run") or {}
     report(scan=dict(totals, at=time.time(), run_files=run.get("files", 0), run_bytes=run.get("bytes", 0)))
-    pipeline = Pipeline(remote)
+    pipeline = Pipeline(remote, retention_days=days)
     try:
         deferred = 0
         sequencer = Sequencer(db, device)
@@ -1030,7 +1170,7 @@ def rotate(db, force):
         raise
     if days is not None:
         report(phase="pruning")
-        prune(db, remote, days)
+        prune_v2(db, days)
     if deferred:
         run = load_status().get("run") or {}
         report(run=dict(run, deferred=deferred))

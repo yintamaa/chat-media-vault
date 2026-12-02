@@ -54,7 +54,9 @@ class Drive:
         raise AssertionError(command)
 
 
-class V2RotateTest(unittest.TestCase):
+class V2Harness(unittest.TestCase):
+    """A worker state, fake app folders and a bdpan stand-in for full v2 runs."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -90,9 +92,15 @@ class V2RotateTest(unittest.TestCase):
         with patch.object(time, "time", return_value=self.later):
             return iter(list(self.scan()))
 
-    def run_rotation(self, force=True):
+    def run_rotation(self, force=True, retention=None, days_later=0):
+        config = json.loads((self.state / "config.json").read_text())
+        config["local_retention_days"] = retention
+        (self.state / "config.json").write_text(json.dumps(config))
+        real = time.time
+        # Moving the clock ages the fixtures for cleanup; their change times cannot be set back.
+        clock = patch.object(time, "time", side_effect=lambda: real() + days_later * 86400)
         with patch.object(rotate, "drive", side_effect=self.drive), patch.object(rotate, "backup_key"), \
-                patch.object(rotate, "candidates", side_effect=self.candidates), \
+                patch.object(rotate, "candidates", side_effect=self.candidates), clock, \
                 contextlib.closing(rotate.connect()) as db:
             db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,digest TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
@@ -112,6 +120,9 @@ class V2RotateTest(unittest.TestCase):
                 patch.object(rotate, "drive", side_effect=self.drive):
             return restore.restore(restore.V2_ROOT, None, destination, keyfile=self.state / "recovery.key")
 
+
+
+class V2RotateTest(V2Harness):
     def test_a_run_archives_everything_in_the_v2_layout_and_restores_byte_for_byte(self):
         sources = {self.qq("Pic/2025-05/Ori/a.jpg"): os.urandom(5000), self.qq("Ptt/2025-05/Ori/v.amr"): b"voice",
                    self.qq("Pic/2025-06/Ori/b.jpg"): os.urandom(3000),
@@ -198,6 +209,74 @@ class V2RotateTest(unittest.TestCase):
         self.assertTrue((self.drive.root / f"ChatMediaArchive-{config['archive_id']}" / name).is_file())
         self.assertEqual(self.query("SELECT count(*) FROM files"), [(1,)])
         self.assertEqual(self.query("SELECT count(*) FROM v2_files"), [(1,)])  # and it joins v2 as well
+
+
+class V2CleanupTest(V2Harness):
+    """Local cleanup on the v2 index: per pack as it is verified, and a sweep for earlier packs."""
+
+    def fixtures(self):
+        data = {self.qq("Pic/2025-05/Ori/a.jpg"): os.urandom(3000), self.qq("Pic/2025-06/Ori/b.jpg"): os.urandom(2000),
+                self.wx("attach/c0/2025-05/Img/w.dat"): os.urandom(1000)}
+        for rel, content in data.items():
+            self.write(rel, content)
+        return data
+
+    def remaining(self, data):
+        return sorted(rel for rel in data if (self.base / rel).exists())
+
+    def test_old_originals_go_as_each_pack_is_verified_and_restore_intact(self):
+        data = self.fixtures()
+        self.run_rotation(retention=30, days_later=100)
+        self.assertEqual(self.remaining(data), [])
+        run = json.loads((self.state / "status.json").read_text())["run"]
+        self.assertEqual((run["cleaned_files"], run["cleaned_bytes"]), (3, 6000))
+        self.restore_all(self.tmp / "back")
+        for rel, content in data.items():
+            self.assertEqual((self.tmp / "back" / rel).read_bytes(), content)
+
+    def test_originals_newer_than_the_retention_stay(self):
+        data = self.fixtures()
+        self.run_rotation(retention=30, days_later=10)
+        self.assertEqual(self.remaining(data), sorted(data))
+        self.assertEqual(self.query("SELECT count(*) FROM v2_files"), [(3,)])
+
+    def test_cleanup_off_keeps_everything(self):
+        data = self.fixtures()
+        self.run_rotation(retention=None, days_later=100)
+        self.assertEqual(self.remaining(data), sorted(data))
+
+    def test_an_original_that_no_longer_matches_the_archive_is_never_deleted(self):
+        path = self.write(self.qq("Pic/2025-05/Ori/a.jpg"), b"archived")
+        sig = rotate.signature(path.lstat())
+        sha = hashlib.sha256(b"archived").hexdigest()
+        path.write_bytes(b"edited!!")  # same size, new content and times
+        self.assertFalse(rotate.delete_original(path, sig, sha))
+        os.utime(path, ns=(sig[3], sig[3]))
+        self.assertFalse(rotate.delete_original(path, rotate.signature(path.lstat()), sha))  # hash still differs
+        self.assertEqual(path.read_bytes(), b"edited!!")
+        same = self.write(self.qq("Pic/2025-05/Ori/b.jpg"), b"kept as is")
+        self.assertTrue(rotate.delete_original(same, rotate.signature(same.lstat()),
+                                               hashlib.sha256(b"kept as is").hexdigest()))
+        self.assertFalse(same.exists())
+
+    def test_the_sweep_cleans_files_archived_by_earlier_runs(self):
+        data = self.fixtures()
+        self.run_rotation()
+        uploads = len(self.drive.uploads)
+        self.run_rotation(retention=30, days_later=100)
+        self.assertEqual(len(self.drive.uploads), uploads)  # nothing new to archive
+        self.assertEqual(self.remaining(data), [])
+
+    def test_the_sweep_keeps_files_whose_pack_or_manifest_is_missing(self):
+        data = self.fixtures()
+        self.run_rotation()
+        [manifest] = (self.drive.root / rotate.V2_ROOT).rglob("qq_2025-06_*.manifest")
+        manifest.unlink()
+        with patch.object(rotate, "pack_v2", return_value=(None, 0)), \
+                self.assertRaisesRegex(RuntimeError, "缺失"):
+            self.run_rotation(retention=30, days_later=100)
+        self.assertEqual(self.remaining(data), [self.qq("Pic/2025-06/Ori/b.jpg")])
+        self.assertEqual(self.query("SELECT count(*) FROM v2_files WHERE pack LIKE 'qq_2025-06_%'"), [(0,)])
 
 
 if __name__ == "__main__":
