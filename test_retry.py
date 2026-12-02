@@ -1,3 +1,5 @@
+import subprocess
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -27,6 +29,23 @@ class RetryTest(unittest.TestCase):
             with self.assertRaises(rotate.DriveError):
                 rotate.transfer("upload", "a", "b")
         drive.assert_called_once()
+
+    def test_a_missing_path_is_not_retried(self):
+        reply = json.dumps({"code": 1, "data": None, "error": "找不到指定的文件或目录（错误码 -9），请检查路径是否正确。"})
+        done = subprocess.CompletedProcess([], 0, stdout=reply.encode(), stderr=b"")
+        with patch("subprocess.run", return_value=done) as run:
+            with self.assertRaises(rotate.DriveError) as caught:
+                list(rotate.list_remote("ChatMediaArchive/data/qq/x/2027-01"))
+        self.assertEqual(caught.exception.status, "not_found")
+        run.assert_called_once()
+
+    def test_a_rate_limited_listing_is_retried(self):
+        limited = json.dumps({"code": 1, "data": None, "error": "列表请求失败: baidupan: API error errno=20013"})
+        replies = [subprocess.CompletedProcess([], 0, stdout=limited.encode(), stderr=b""),
+                   subprocess.CompletedProcess([], 0, stdout=b"[]", stderr=b"")]
+        with patch("subprocess.run", side_effect=replies) as run:
+            self.assertEqual(list(rotate.list_remote("ChatMediaArchive")), [])
+        self.assertEqual(run.call_count, 2)
 
     def test_persistent_failure_gives_up(self):
         with patch.object(rotate, "drive", side_effect=rotate.DriveError("x")) as drive:

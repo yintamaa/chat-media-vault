@@ -403,7 +403,9 @@ def pack_v2(group, rows, sequencer, device):
 
 
 # Pauses before retrying a transfer that failed for a reason other than authorisation.
-RETRY_DELAYS = (10, 30)
+# Baidu rate-limits long runs with intermittent HTTP 403 (errno 20013) that can last minutes.
+RETRY_DELAYS = (10, 30, 120, 300)
+MISSING = re.compile(r"错误码 -9|errno=-9")
 
 
 class DriveError(RuntimeError):
@@ -442,8 +444,11 @@ def drive(*args):
         status = data.get("status") if isinstance(data, dict) else None
         reason = status or reply.get("code", result.returncode)
         detail = reply.get("error") or reply.get("message")
+        detail = detail if isinstance(detail, str) else ""
         # bdpan's own text (for example a missing path) is what tells one failure from another.
-        message = f"bdpan {args[0]} 未完成 ({reason})" + (f"：{detail}" if isinstance(detail, str) and detail else "")
+        message = f"bdpan {args[0]} 未完成 ({reason})" + (f"：{detail}" if detail else "")
+        if not status and MISSING.search(detail):
+            status = "not_found"  # retrying cannot make a missing path appear
         raise DriveError(message, status)
     return reply
 
@@ -532,7 +537,7 @@ def list_remote(folder):
     """Every entry of a cloud folder; a listing that cannot be read raises instead of coming back short."""
     offset = 0
     while True:
-        rows = drive("ls", folder, "--start", str(offset), "--limit", "1000")
+        rows = transfer("ls", folder, "--start", str(offset), "--limit", "1000")
         if not isinstance(rows, list):
             raise RuntimeError("无法读取网盘目录列表")
         yield from rows

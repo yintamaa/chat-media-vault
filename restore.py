@@ -37,7 +37,7 @@ def fetch(remote, name, folder):
     for attempt in range(3):
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             try:
-                rotate.drive("download", remote + "/" + name, tmp)
+                rotate.transfer("download", remote + "/" + name, tmp)
             except (RuntimeError, subprocess.TimeoutExpired):
                 if attempt == 2:
                     raise
