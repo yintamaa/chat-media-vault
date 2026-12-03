@@ -283,7 +283,7 @@ class SameNamesTest(V2Harness):
     """Pack names repeat across account folders (every QQ account has an undated folder)."""
 
     def fixtures(self):
-        own = self.qq("Emoji/marketface/1/a.png")
+        own = self.qq("File/Thumb/a.png")  # undated and not a sticker, so cleanup applies
         shared = "com.tencent.qq/Data/Library/Application Support/QQ/global/nt_data/Emoji/emoji-resource/s.png"
         self.write(own, b"sticker the user received")
         self.write(shared, b"qq's own resource")
@@ -299,6 +299,17 @@ class SameNamesTest(V2Harness):
         self.assertFalse((self.base / own).exists())
         self.assertTrue((self.base / shared).exists(), "QQ's global resources are never deleted locally")
         self.assertEqual(self.query("SELECT count(*) FROM v2_files"), [(2,)])
+
+    def test_stickers_are_never_cleaned_but_pictures_are(self):
+        sticker = self.qq("Emoji/personal_emoji/Ori/fav.gif")
+        recv = self.qq("Emoji/emoji-recv/2025-05/Ori/r.gif")
+        picture = self.qq("Pic/2025-05/Ori/p.jpg")
+        for rel in (sticker, recv, picture):
+            self.write(rel, rel.encode())
+        self.run_rotation(retention=30, days_later=100)
+        self.assertEqual([(self.base / r).exists() for r in (sticker, recv, picture)], [True, True, False])
+        self.run_rotation(retention=30, days_later=200)  # the end-of-run sweep keeps them too
+        self.assertEqual([(self.base / r).exists() for r in (sticker, recv)], [True, True])
 
     def test_per_pack_cleanup_also_keeps_qq_global(self):
         own, shared = self.fixtures()

@@ -121,6 +121,25 @@ class RestoreV2Test(unittest.TestCase):
         again = self.run_restore()
         self.assertEqual((again["restored"], again["identical"]), (0, 4))
 
+    def test_packs_whose_wanted_files_are_already_in_place_are_not_downloaded(self):
+        self.standard()
+        self.run_restore()
+        fetched = []
+        real = self.archive.fetch
+
+        def counting(folder, name, dest):
+            fetched.append(name)
+            return real(folder, name, dest)
+
+        with patch.object(restore, "fetch", counting):
+            (self.out / qq("Ptt/2025-05/Ori/v.amr")).unlink()
+            counts = self.run_restore()
+        self.assertEqual((counts["restored"], counts["identical"]), (1, 3))
+        self.assertEqual([n for n in fetched if n.endswith(".pack")], ["qq_2025-05_mac0001_p001.pack"])
+        (self.out / qq("Pic/2025-06/Ori/b.jpg")).write_bytes(b"edited")  # different content is not "in place"
+        counts = self.run_restore()
+        self.assertEqual(counts["conflicts"], 1)
+
     def test_filters_by_product_month_and_kind(self):
         self.standard()
         counts = self.run_restore(product="qq", month="2025-05", kind="voice")

@@ -243,6 +243,18 @@ def extract_v2(package, manifest, wanted, destination, patterns, gpg):
     return counts
 
 
+def already_there(manifest, entry, destination):
+    """Whether the restore target already holds exactly this archived file."""
+    rel = vf.local_rel(manifest["platform"], manifest["product"], manifest["account"], entry["path"])
+    root = destination if destination is not None else rotate.source_root(rel.split("/", 1)[0])
+    path = root / rel
+    try:
+        st = path.lstat()
+        return stat.S_ISREG(st.st_mode) and st.st_size == entry["size"] and vf.file_hash(path) == entry["sha256"]
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return False
+
+
 def restore_v2(root, pack, destination, keyfile=None, key_version=None, product=None, account=None,
                month=None, kind=None):
     """Restore a format v2 archive, optionally narrowed to a product, account folder, month prefix or kind.
@@ -298,6 +310,12 @@ def restore_v2(root, pack, destination, keyfile=None, key_version=None, product=
                 continue
             wanted = {f["path"] for f in manifest["files"]
                       if (not kind or f["kind"] == kind) and owner + (f["path"],) not in seen}
+            # Files already in place need no download; a pack whose wanted files are all present is skipped.
+            present = {f["path"] for f in manifest["files"]
+                       if f["path"] in wanted and already_there(manifest, f, destination)}
+            total["identical"] += len(present)
+            seen.update(owner + (path,) for path in present)
+            wanted -= present
             if not wanted:
                 continue
             gpg = vf.GPG(rotate.GPG, home, masters[0])

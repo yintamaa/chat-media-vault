@@ -283,6 +283,9 @@ def v2_gpg():
 # Accounts whose files are archived but never deleted locally: QQ's shared "global" folder
 # holds the app's own resources (system emoji and the like), not chat attachments.
 KEEP_LOCAL = {("qq", "global")}
+# Kinds the chat app keeps using as a library rather than as old messages: deleting stickers
+# empties QQ's sticker panels (favourites, store stickers, base emoji), so they stay local.
+KEEP_LOCAL_KINDS = {"sticker"}
 
 
 def ensure_v2_tables(db):
@@ -883,7 +886,7 @@ def removable(rel, sig, cutoff_ns, allow):
     if max(sig[3:]) >= cutoff_ns:
         return None
     entry = vf.classify(rel)
-    if (entry.product, entry.account) in KEEP_LOCAL:
+    if (entry.product, entry.account) in KEEP_LOCAL or entry.kind in KEEP_LOCAL_KINDS:
         return None
     path = locate(rel)
     if not any(r in path.parents for r in allow) or path.resolve() != path:
