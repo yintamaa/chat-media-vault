@@ -13,6 +13,8 @@ import re
 import sqlite3
 import time
 
+import storage
+
 SCHEMA = 1
 WEEK = 7 * 86400
 SPEED_WINDOW = 10
@@ -63,14 +65,14 @@ def worker_running(state):
 
 def index_totals(state):
     """Cloud totals from index.sqlite, cached until the file changes."""
-    path = state / "index.sqlite"
+    path = storage.layout(state)[0] / "index.sqlite"
     try:
         st = path.stat()
     except FileNotFoundError:
         return dict(packs=0, files=0, bytes=0), None
-    key = (st.st_mtime_ns, st.st_size)
+    key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     if _index_cache.get("key") != key:
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
         try:
             tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             files = size = packs = 0
@@ -139,7 +141,11 @@ def build(state, config=None):
             config = json.loads((state / "config.json").read_text())
         except (OSError, ValueError):
             config = {}
-    cloud, completed = index_totals(state)
+    try:
+        cloud, completed = index_totals(state)
+    except storage.Unavailable as exc:
+        cloud, completed = dict(packs=0, files=0, bytes=0), None
+        worker = dict(worker, state="failed", phase=None, error=dict(at=time.time(), message=str(exc)))
     packs = worker.get("recent_packs") or []
     run = worker.get("run") or {}
     scan = worker.get("scan")

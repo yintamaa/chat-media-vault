@@ -52,3 +52,22 @@ rm "$HOME/Library/LaunchAgents/$LABEL.plist"
 ```
 
 停用后仍需保存恢复密钥，以便取回已上传的附件。
+
+## macOS 外置盘
+
+只迁移工作目录时，保留本机安装入口、锁、设备标识、配置和密钥。暂停正在同步的任务，在没有待传包、没有待处理的旧版 pending 且持有归档锁时复制已有 index.sqlite，验证文件摘要、SQLite 完整性和索引条数，建立同卷的 queue 目录。在安装目录新建 storage.json，例如
+
+```json
+{
+  "volume": "/Volumes/ArchiveDrive",
+  "uuid": "替换为该卷的 VolumeUUID",
+  "workspace": "ApplicationData/ChatMediaVault/本机目录",
+  "sources": {}
+}
+```
+
+volume 是实际挂载点，uuid 从 diskutil info -plist 读取。workspace 和每个来源目录均相对于该卷。每台电脑独立使用自己的工作目录。挂载点、卷 UUID、目录或既有索引检查失败时，任务会停止并提示重新挂载。首次访问可移动宗卷可能需要本人确认。索引、暂存包及验证用临时目录随盘移动，定时任务、运行日志、授权及恢复密钥留在本机。不要运行中拔盘。
+
+sources 为空时从原位置读附件。仅在客户端验证通过后，按产品加入 com.tencent.qq 或 com.tencent.xinWeChat，值为保留原容器相对结构的外置基目录。每个来源必须覆盖该产品全部账号和附件类型。示例中若 com.tencent.qq 对应 Media/Chat/QQ/.history，则扫描 Media/Chat/QQ/.history/com.tencent.qq/Data/Library/Application Support/QQ 下的账号。恢复到原位、清理和取包使用同一物理根，路径内部仍拒绝符号链接。不要将普通下载目录作为归档来源。
+
+迁移前关闭对应客户端，保留原件并核对文件内容。设备号、inode 和 ctime 在跨卷后会变，已经归档的文件仅在新文件与旧索引的 SHA-256 一致时才能更新签名，避免重复上传。确认客户端重启后仍能读写，并用 scan 检查两类来源。回退前停用任务，将最新索引和队列同步回原目录，恢复客户端目录后再撤销配置。不要用过期的空索引替代当前索引。

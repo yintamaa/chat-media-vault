@@ -123,6 +123,27 @@ class PipelineTest(unittest.TestCase):
                 # Concurrent verification reads one pack back while the next uploads.
                 self.assertEqual(overlap, concurrent)
 
+    def test_external_media_resume_with_local_cloud(self):
+        mount = self.tmp / "disk"
+        work = mount / "work"
+        work.mkdir(parents=True)
+        self.base.rename(mount / "media")
+        sqlite3.connect(work / "index.sqlite").close()
+        spec = dict(volume=str(mount), uuid="fixture", workspace="work",
+                    sources={"com.tencent.qq": "media"})
+        (self.state / "storage.json").write_text(json.dumps(spec))
+        with patch.object(Path, "is_mount", lambda p: p == mount), \
+                patch("storage.volume_uuid", return_value="fixture"):
+            with self.assertRaisesRegex(RuntimeError, "network"):
+                self.run_rotation(Cloud(self.tmp / "cloud", fail_upload=2), False)
+            self.assertTrue(rotate.queued())
+            self.assertEqual(rotate.queue_dir(), work / "queue")
+            self.run_rotation(Cloud(self.tmp / "cloud"), False)
+            self.assertFalse(rotate.queued())
+            with contextlib.closing(rotate.connect()) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM v2_files").fetchone(), (8,))
+            self.assertFalse((self.state / "index.sqlite").exists())
+
     def test_failure_keeps_verified_packs_and_queues_the_rest(self):
         cloud = Cloud(self.tmp / "cloud", fail_upload=3)
         with self.assertRaisesRegex(RuntimeError, "network"):

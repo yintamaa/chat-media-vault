@@ -28,6 +28,7 @@ import uuid
 
 import recovery
 import status
+import storage
 import vaultformat as vf
 
 HOME = Path.home()
@@ -68,10 +69,20 @@ def windows_folders():
     return {key: Path(value) for key, value in folders.items()}
 
 
+def workspace():
+    return storage.layout(STATE)[0]
+
+
+@functools.lru_cache(maxsize=4)
+def mac_sources(state):
+    # Each worker/restore command is a separate process. Never run diskutil per attachment.
+    return storage.layout(state)[1]
+
+
 def source_root(app_dir):
     """Return the folder that archive paths starting with app_dir are relative to."""
     if not WSL:
-        return BASE
+        return mac_sources(STATE).get(app_dir, BASE)
     return windows_folders()["qq" if app_dir == "Tencent Files" else "wechat"]
 
 
@@ -91,6 +102,7 @@ def interrupted_retry(call, attempts=5):
 
 
 def roots():
+    mac_sources.cache_clear()
     # glob silently skips privacy-denied directories. A partial scan must not mark the week complete.
     groups = {}
     for pattern in PATTERNS:
@@ -238,9 +250,9 @@ class HashReader:
 
 def queue_dir():
     """Packs waiting for upload or verification, oldest first by directory name."""
-    folder = STATE / "queue"
+    folder = workspace() / "queue"
     folder.mkdir(exist_ok=True)
-    legacy = STATE / "pending"  # the single slot used by earlier versions
+    legacy = workspace() / "pending"  # the single slot used by earlier versions
     if legacy.exists():
         legacy.rename(folder / "0-legacy")
     return folder
@@ -341,7 +353,7 @@ def pack(batch):
     started = time.time()
     filename = f"chat-{uuid.uuid4().hex}.tar.gz.gpg"
     track(filename, "packing", files=len(batch), bytes=sum(sig[2] for _, sig in batch), started_at=started)
-    with tempfile.TemporaryDirectory(dir=STATE, prefix="build-") as tmp:
+    with tempfile.TemporaryDirectory(dir=workspace(), prefix="build-") as tmp:
         work = Path(tmp) / "item"
         work.mkdir()
         rows = []
@@ -397,7 +409,7 @@ def pack_v2(group, rows, sequencer, device):
     name = vf.pack_stem(product, month, device, seq) + ".pack"
     started = time.time()
     track(name, "packing", files=len(rows), bytes=sum(sig[2] for _, sig, _ in rows), started_at=started)
-    with tempfile.TemporaryDirectory(dir=STATE, prefix="build-") as tmp:
+    with tempfile.TemporaryDirectory(dir=workspace(), prefix="build-") as tmp:
         work = Path(tmp) / "item"
         work.mkdir()
         manifest, locked = vf.seal(group, rows, locate, signature, v2_gpg(), work, device, seq, platform())
@@ -646,7 +658,7 @@ def verify_v2(job, db):
     folder = V2_ROOT + "/" + meta["folder"]
     began = time.time()
     track(name, "verifying", **job["entry"])
-    with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+    with tempfile.TemporaryDirectory(dir=workspace(), prefix="verify-") as tmp:
         package = download(folder, meta["pack"], Path(tmp), meta["pack_sha256"])
         sealed = download(folder, meta["manifest"], Path(tmp), meta["manifest_sha256"])
         gpg = v2_gpg()
@@ -669,7 +681,7 @@ def verify(job, remote, db):
     name, rows, digest = job["name"], job["rows"], job["digest"]
     began = time.time()
     track(name, "verifying", **job["entry"])
-    with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+    with tempfile.TemporaryDirectory(dir=workspace(), prefix="verify-") as tmp:
         package = download(remote, name, Path(tmp), digest)
         check_contents(package, rows)
     ensure_pack_table(db)
@@ -683,7 +695,7 @@ def verify(job, remote, db):
 def finish_job(job, began):
     """Retire a verified queue item and record it on the dashboard."""
     name, rows = job["name"], job["rows"]
-    retired = STATE / ("done-" + uuid.uuid4().hex)
+    retired = workspace() / ("done-" + uuid.uuid4().hex)
     job["item"].rename(retired)
     shutil.rmtree(retired)
     finished = time.time()
@@ -707,7 +719,10 @@ def finish(db, remote):
 
 
 def connect():
-    return sqlite3.connect(STATE / "index.sqlite", timeout=60)
+    work = workspace()
+    if work != STATE:
+        return sqlite3.connect((work / "index.sqlite").as_uri() + "?mode=rw", uri=True, timeout=60)
+    return sqlite3.connect(work / "index.sqlite", timeout=60)
 
 
 DONE = object()
@@ -763,7 +778,7 @@ class Pipeline:
         while True:
             self.check()
             reserved = self.reserved()
-            if shutil.disk_usage(STATE).free - reserved >= needed:
+            if shutil.disk_usage(workspace()).free - reserved >= needed:
                 return True
             if not reserved:
                 return False
@@ -964,7 +979,7 @@ def prune_v2(db, days):
             del by_pack[(name, folder)]
     damaged = False
     for name, folder in random.sample(sorted(by_pack), min(PRUNE_SAMPLE, len(by_pack))):
-        with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+        with tempfile.TemporaryDirectory(dir=workspace(), prefix="verify-") as tmp:
             try:
                 download(V2_ROOT + "/" + folder, name, Path(tmp), recorded[(name, folder)][1])
             except DigestMismatch:
@@ -1035,7 +1050,7 @@ def reindex_v2(db):
                     if (not name.endswith(".pack") or manifest_name not in rows or (folder, name) in known
                             or f"_{device}_p" not in name):
                         continue
-                    with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+                    with tempfile.TemporaryDirectory(dir=workspace(), prefix="verify-") as tmp:
                         transfer("download", f"{V2_ROOT}/{folder}/{manifest_name}", tmp)
                         sealed = Path(tmp) / manifest_name
                         manifest = gpg.open_manifest(sealed)
@@ -1101,7 +1116,7 @@ def prune(db, remote, days):
         db.executemany("INSERT OR IGNORE INTO packs VALUES(?,?,?,NULL)", backfill)
     damaged = False
     for name, digest in random.sample(sorted(by_package), min(PRUNE_SAMPLE, len(by_package))):
-        with tempfile.TemporaryDirectory(dir=STATE, prefix="verify-") as tmp:
+        with tempfile.TemporaryDirectory(dir=workspace(), prefix="verify-") as tmp:
             try:
                 download(remote, name, Path(tmp), digest)
             except DigestMismatch:
@@ -1306,7 +1321,7 @@ def main():
             if not (STATE / "recovery.key").is_file():
                 raise RuntimeError("请从备份恢复 recovery.key")
             for pattern in ("build-*", "verify-*", "done-*"):
-                for tmp in STATE.glob(pattern):
+                for tmp in workspace().glob(pattern):
                     shutil.rmtree(tmp)
             with contextlib.closing(connect()) as db:
                 db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,digest TEXT)")
