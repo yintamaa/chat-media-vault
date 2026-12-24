@@ -1269,6 +1269,15 @@ def rotate(db, force):
     report(state="idle", phase="done", current=None)
 
 
+def clean_workspace():
+    # The first readdir on removable storage can be interrupted by macOS.
+    # Retry only the listing, never replay a deletion or an upload.
+    work = workspace()
+    for tmp in interrupted_retry(lambda: list(work.iterdir())):
+        if tmp.name.startswith(("build-", "verify-", "done-")) and not tmp.is_symlink():
+            shutil.rmtree(tmp)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["init", "scan", "run", "scheduled", "backup-key", "show-passphrase",
@@ -1320,9 +1329,7 @@ def main():
         try:
             if not (STATE / "recovery.key").is_file():
                 raise RuntimeError("请从备份恢复 recovery.key")
-            for pattern in ("build-*", "verify-*", "done-*"):
-                for tmp in workspace().glob(pattern):
-                    shutil.rmtree(tmp)
+            clean_workspace()
             with contextlib.closing(connect()) as db:
                 db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sig TEXT,sha TEXT,pack TEXT,digest TEXT)")
                 db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")

@@ -57,6 +57,20 @@ class ExternalStorage(unittest.TestCase):
             rotate.connect()
         self.assertFalse((self.work / "index.sqlite").exists())
 
+    def test_interrupted_mount_listing_is_retried_without_touching_links(self):
+        temporary = self.work / "build-fixture"
+        temporary.mkdir()
+        outside = self.state / "untouched"
+        outside.mkdir()
+        (self.work / "done-link").symlink_to(outside)
+        with patch.object(Path, "iterdir", side_effect=[InterruptedError(), [temporary, self.work / "done-link"]]):
+            rotate.clean_workspace()
+        self.assertFalse(temporary.exists())
+        self.assertTrue(outside.exists())
+        with patch.object(Path, "iterdir", side_effect=PermissionError()):
+            with self.assertRaises(PermissionError):
+                rotate.clean_workspace()
+
     def test_reject_redirected_work_and_queue(self):
         (self.work / "queue").symlink_to(self.state)
         with self.assertRaises(storage.Unavailable):
