@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -164,3 +165,100 @@ class ExternalStorage(unittest.TestCase):
                                                io.BytesIO(b"123"), None), "conflicts")
             self.assertFalse((self.state / "test.png").exists())
         self.assertFalse(rotate.BASE.exists())
+
+
+class AttachmentImage(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.app = "com.tencent.xinWeChat"
+        self.disk = self.home / "external"
+        self.target = self.home / "Library/Containers" / self.app / "Data/Documents/.ChatMediaVolume"
+        self.media = self.target / "History" / self.app
+        self.media.mkdir(parents=True)
+        self.image = self.disk / "chat.sparsebundle"
+        self.image.mkdir(parents=True)
+        (self.disk / "work").mkdir()
+        (self.disk / "work/index.sqlite").touch()
+        self.source = {"image": self.image.name, "uuid": "inner"}
+        self.spec = dict(volume=str(self.disk), workspace="work", uuid="outer", sources={self.app: self.source})
+        self.mounts = {self.disk: "outer", self.target: "inner"}
+        (self.home / "storage.json").write_text(json.dumps(self.spec))
+        for item in [patch.object(Path, "home", return_value=self.home),
+                     patch.object(Path, "is_mount", lambda path: path in self.mounts),
+                     patch.object(storage, "volume_uuid", side_effect=lambda path: self.mounts[path])]:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def test_mounted_source_requires_both_volumes_and_canonical_tree(self):
+        work, sources = storage.layout(self.home)
+        self.assertEqual(work, self.disk / "work")
+        self.assertEqual(sources, {self.app: self.target / "History"})
+        for path in (self.target, self.disk):
+            old = self.mounts.pop(path)
+            with self.assertRaises(storage.Unavailable):
+                storage.layout(self.home)
+            self.mounts[path] = "different"
+            with self.assertRaises(storage.Unavailable):
+                storage.layout(self.home)
+            self.mounts[path] = old
+        self.assertEqual(storage.layout(self.home)[1], sources)
+        self.media.rmdir()
+        self.media.symlink_to(self.disk)
+        with self.assertRaises(storage.Unavailable):
+            storage.layout(self.home)
+
+    def test_new_device_number_requires_same_contents_before_rebinding(self):
+        path = self.media / "sample"
+        path.write_bytes(b"abc")
+        rel = self.app + "/sample"
+        sig = rotate.signature(path.lstat())
+        old = [sig[0] + 1, *sig[1:]]
+        expected = hashlib.sha256(b"abc").hexdigest()
+        with patch.object(rotate, "STATE", self.home), patch.object(rotate, "WSL", False), \
+                sqlite3.connect(":memory:") as db:
+            rotate.ensure_v2_tables(db)
+            db.execute("INSERT INTO v2_files VALUES(?, ?, 'wrong', 'pack', 'folder')", (rel, json.dumps(old)))
+            self.assertFalse(rotate.archived_after_remount(db, rel, sig))
+            self.assertTrue(rotate.archived(db, rel, old, "v2_files"))
+            db.execute("UPDATE v2_files SET sha=?", (expected,))
+            self.mounts[self.target] = "replacement"
+            with self.assertRaises(storage.Unavailable):
+                rotate.archived_after_remount(db, rel, sig)
+            self.mounts[self.target] = "inner"
+            self.assertTrue(rotate.archived_after_remount(db, rel, sig))
+            self.assertTrue(rotate.archived(db, rel, sig, "v2_files"))
+            self.assertFalse(rotate.archived_after_remount(db, rel, [*sig[:2], 4, *sig[3:]]))
+
+    def test_no_custom_mount_point_or_redirected_image(self):
+        self.source["target"] = str(self.home)
+        with self.assertRaises(ValueError):
+            storage.image_paths(self.disk, self.app, self.source)
+        self.image.rmdir()
+        self.image.symlink_to(self.home)
+        with self.assertRaises(storage.Unavailable):
+            storage.layout(self.home)
+
+    def test_no_overmount_or_detach_when_running(self):
+        import media_volume
+        with patch.object(media_volume, "hdiutil") as run:
+            self.mounts.pop(self.target)
+            with self.assertRaisesRegex(storage.Unavailable, "本机文件"):
+                media_volume.operate(self.spec, "mount")
+            run.assert_not_called()
+            self.mounts[self.target] = "inner"
+            with patch.object(media_volume, "check_backing"), patch.object(media_volume.subprocess, "run") as process:
+                process.return_value.returncode = 0
+                with self.assertRaisesRegex(storage.Unavailable, "先正常退出"):
+                    media_volume.operate(self.spec, "eject")
+            run.assert_not_called()
+
+    def test_other_image_at_same_mount_is_not_ejected(self):
+        import media_volume
+        import plistlib
+        info = {"images": [{"image-path": "other", "system-entities": [{"mount-point": str(self.target)}]}]}
+        with patch.object(media_volume, "hdiutil", return_value=plistlib.dumps(info)) as run:
+            with self.assertRaisesRegex(storage.Unavailable, "不匹配"):
+                media_volume.operate(self.spec, "eject")
+            run.assert_called_once_with("info", "-plist")

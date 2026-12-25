@@ -1198,6 +1198,32 @@ def archived(db, rel, sig, table="files"):
     return bool(row) and json.loads(row[0]) == sig
 
 
+def archived_after_remount(db, rel, sig):
+    """Rebind a v2 index entry only after verifying this file on its configured external volume."""
+    row = db.execute("SELECT sig,sha FROM v2_files WHERE path=?", (rel,)).fetchone()
+    if not row:
+        return False
+    old = json.loads(row[0])
+    if old == sig:
+        return True
+    if WSL or old[0] == sig[0] or old[1:] != sig[1:]:
+        return False
+    base = source_root(rel.split("/", 1)[0])
+    path = base / rel
+    if base == BASE or not path.is_relative_to(base) or path.resolve() != path:
+        return False
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or signature(before) != sig
+                    or copy_hash(stream) != row[1] or signature(path.lstat()) != sig):
+                return False
+    except FileNotFoundError:
+        return False
+    return db.execute("UPDATE v2_files SET sig=? WHERE path=? AND sig=? AND sha=?",
+                      (json.dumps(sig), rel, *row)).rowcount == 1
+
+
 def rotate(db, force):
     config = json.loads((STATE / "config.json").read_text())
     days = config["local_retention_days"]
@@ -1237,12 +1263,14 @@ def rotate(db, force):
     # A counting pass gives the dashboard totals and an ETA; the second pass keeps memory to one batch.
     report(phase="scanning")
     totals = dict(files=0, bytes=0, pending_files=0, pending_bytes=0)
-    for rel, sig in candidates():
-        totals["files"] += 1
-        totals["bytes"] += sig[2]
-        if not archived(db, rel, sig, "v2_files"):
-            totals["pending_files"] += 1
-            totals["pending_bytes"] += sig[2]
+    # Finish any device-number corrections before the upload thread opens its own database.
+    with db:
+        for rel, sig in candidates():
+            totals["files"] += 1
+            totals["bytes"] += sig[2]
+            if not archived_after_remount(db, rel, sig):
+                totals["pending_files"] += 1
+                totals["pending_bytes"] += sig[2]
     # A pack resumed before the scan is already excluded from pending; record the baseline.
     run = load_status().get("run") or {}
     report(scan=dict(totals, at=time.time(), run_files=run.get("files", 0), run_bytes=run.get("bytes", 0)))

@@ -68,6 +68,36 @@ rm "$HOME/Library/LaunchAgents/$LABEL.plist"
 
 volume 是实际挂载点，uuid 从 diskutil info -plist 读取。workspace 和每个来源目录均相对于该卷。每台电脑独立使用自己的工作目录。macOS 可能把同一设备号分配给新插入的同名盘。程序在打开工作目录和定位附件时重新读取卷 UUID。挂载点、卷 UUID、目录或既有索引检查失败时，任务会停止并提示重新挂载。首次访问可移动宗卷可能需要本人确认。macOS 后台任务在主线程列出工作目录和附件目录时，单次读取等待 45 秒仍未返回就报错并释放锁。请检查外置盘和系统访问提示，确认后可从看板重试，或等下一次每小时检查。该时限不用于打包、上传、回读或删除文件。索引、暂存包及验证用临时目录随盘移动，定时任务、运行日志、授权及恢复密钥留在本机。不要运行中拔盘。
 
-sources 为空时从原位置读附件。仅在客户端验证通过后，按产品加入 com.tencent.qq 或 com.tencent.xinWeChat，值为保留原容器相对结构的外置基目录。每个来源必须覆盖该产品全部账号和附件类型。示例中若 com.tencent.qq 对应 Media/Chat/QQ/.history，则扫描 Media/Chat/QQ/.history/com.tencent.qq/Data/Library/Application Support/QQ 下的账号。恢复到原位、清理和取包使用同一物理根，路径内部仍拒绝符号链接。不要将普通下载目录作为归档来源。
+sources 为空时从原位置读附件。仅在客户端验证通过后，按产品加入 com.tencent.qq 或 com.tencent.xinWeChat。普通目录使用保留原容器相对结构的外置基目录。每个来源必须覆盖该产品全部账号和附件类型。示例中若 com.tencent.qq 对应 Media/Chat/QQ/.history，则扫描 Media/Chat/QQ/.history/com.tencent.qq/Data/Library/Application Support/QQ 下的账号。恢复到原位、清理和取包使用同一物理根，路径内部仍拒绝符号链接。不要将普通下载目录作为归档来源。
 
 迁移前关闭对应客户端，保留原件并核对文件内容。设备号、inode 和 ctime 在跨卷后会变，已经归档的文件仅在新文件与旧索引的 SHA-256 一致时才能更新签名，避免重复上传。确认客户端重启后仍能读写，并用 scan 检查两类来源。回退前停用任务，将最新索引和队列同步回原目录，恢复客户端目录后再撤销配置。不要用过期的空索引替代当前索引。
+
+### 客户端无法直接读取外置目录时
+
+下载路径只决定应用明示的文件保存位置。先重启并在本人登录后验证客户端对目标目录的访问。如果原始应用不能访问链接目标，保留原目录。不要修改应用签名或关闭沙盒。
+
+受支持的另一个来源是已准备好的 APFS 稀疏捆绑磁盘映像。每个应用使用独立映像。外置盘和映像各有一个 UUID，均须核对。下面是 storage.json 中 sources 字段的混合配置示例。
+
+```json
+{
+  "com.tencent.qq": "Media/Chat/QQ/.history",
+  "com.tencent.xinWeChat": {
+    "image": "Media/Chat/WeChat/WeChat-Media.sparsebundle",
+    "uuid": "替换为映像中 APFS 卷的 VolumeUUID"
+  }
+}
+```
+
+映像的固定挂载点为 `~/Library/Containers/<应用标识>/Data/Documents/.ChatMediaVolume`，预先建立的空目录须属于对应应用。映像中的 `History/<应用标识>/` 保留容器的相对结构。只在映像挂载、数据已复制并核验、客户端读写通过后切换附件目录和归档来源。聊天数据库和登录信息留在原处。命令只管理已准备好的映像，不会替你创建、复制或删除聊天数据。
+
+重启或重新插入外置盘后先执行挂载，再打开客户端。拔盘前正常退出使用映像的客户端，等待归档结束，执行卸载后再从 Finder 弹出外置盘。挂载和卸载由用户手动发起，没有新增登录项。
+
+```sh
+cd "$HOME/Library/Application Support/ChatMediaArchive"
+/usr/bin/python3 -B media_volume.py mount
+/usr/bin/python3 -B media_volume.py status
+# 仅在准备拔盘时执行
+/usr/bin/python3 -B media_volume.py eject
+```
+
+映像被挂在其他位置、挂载点已有数据、卷 UUID 不符或卸载时应用仍在运行，先核对实际状态再试。遇到本机新增文件应先单独保留并比对，禁止覆盖。重挂后设备号可能改变。首次扫描遇到只有设备号变化的外置附件，会重新核对内容和原索引摘要，匹配后更新签名，避免重复上传。

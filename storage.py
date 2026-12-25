@@ -40,6 +40,49 @@ def volume_uuid(mount):
     return plistlib.loads(data)["VolumeUUID"]
 
 
+APPS = {"com.tencent.qq": "QQ", "com.tencent.xinWeChat": "WeChat"}
+
+
+def checked(root, relative):
+    path = root / relative
+    if (not path.is_relative_to(root) or path == root or path.resolve() != path
+            or not path.is_dir() or path.stat().st_dev != root.stat().st_dev):
+        raise ValueError
+    return path
+
+
+def disk(spec):
+    volume = Path(spec["volume"])
+    if not volume.is_absolute() or not volume.is_mount() or volume.resolve() != volume:
+        raise ValueError
+    if volume_uuid(volume) != spec["uuid"]:
+        raise ValueError
+    work = checked(volume, spec["workspace"])
+    index = work / "index.sqlite"
+    if not index.is_file() or index.is_symlink() or (work / "queue").is_symlink():
+        raise ValueError
+    return volume, work
+
+
+def image_paths(volume, app, source):
+    """Never accept a caller-supplied mount point or a different app's container."""
+    if app not in APPS or set(source) != {"image", "uuid"} or not source["uuid"]:
+        raise ValueError
+    image = checked(volume, source["image"])
+    target = Path.home() / "Library/Containers" / app / "Data/Documents/.ChatMediaVolume"
+    if image.suffix != ".sparsebundle" or target.resolve() != target or not target.is_dir():
+        raise ValueError
+    return image, target
+
+
+def image_root(target, app, source):
+    if not target.is_mount() or volume_uuid(target) != source["uuid"]:
+        raise Unavailable(f"请先挂载 {APPS[app]} 的原聊天附件盘，再重试。")
+    base = checked(target, "History")
+    checked(target, base / app)
+    return base
+
+
 def layout(state):
     try:
         raw = (state / "storage.json").read_text()
@@ -47,32 +90,21 @@ def layout(state):
         return state, {}
     try:
         spec = json.loads(raw)
-        volume = Path(spec["volume"])
-        if not volume.is_absolute() or not volume.is_mount() or volume.resolve() != volume:
-            raise ValueError
-        device = volume.stat().st_dev
-        if volume_uuid(volume) != spec["uuid"]:
-            raise ValueError
-
-        def checked(relative):
-            path = volume / relative
-            if (not path.is_relative_to(volume) or path == volume or path.resolve() != path
-                    or not path.is_dir() or path.stat().st_dev != device):
-                raise ValueError
-            return path
-
-        work = checked(spec["workspace"])
-        index = work / "index.sqlite"
-        if not index.is_file() or index.is_symlink() or (work / "queue").is_symlink():
-            raise ValueError
+        volume, work = disk(spec)
         sources = {}
-        for app, relative in spec.get("sources", {}).items():
-            if app not in ("com.tencent.qq", "com.tencent.xinWeChat"):
+        for app, source in spec.get("sources", {}).items():
+            if app not in APPS:
                 raise ValueError
-            base = checked(relative)
-            checked(base / app)
-            sources[app] = base
+            if isinstance(source, dict):
+                _, target = image_paths(volume, app, source)
+                sources[app] = image_root(target, app, source)
+            else:
+                base = checked(volume, source)
+                checked(volume, base / app)
+                sources[app] = base
         return work, sources
+    except Unavailable:
+        raise
     except (KeyError, AttributeError, ValueError, TypeError, OSError, RuntimeError,
             subprocess.SubprocessError, plistlib.InvalidFileException) as exc:
         raise Unavailable("请重新挂载原归档盘，检查工作目录、索引和附件目录后重试。") from exc
