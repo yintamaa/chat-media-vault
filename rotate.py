@@ -73,16 +73,10 @@ def workspace():
     return storage.layout(STATE)[0]
 
 
-@functools.lru_cache(maxsize=4)
-def mac_sources(state):
-    # Each worker/restore command is a separate process. Never run diskutil per attachment.
-    return storage.layout(state)[1]
-
-
 def source_root(app_dir):
     """Return the folder that archive paths starting with app_dir are relative to."""
     if not WSL:
-        return mac_sources(STATE).get(app_dir, BASE)
+        return storage.layout(STATE)[1].get(app_dir, BASE)
     return windows_folders()["qq" if app_dir == "Tencent Files" else "wechat"]
 
 
@@ -102,7 +96,6 @@ def interrupted_retry(call, attempts=5):
 
 
 def roots():
-    mac_sources.cache_clear()
     # glob silently skips privacy-denied directories. A partial scan must not mark the week complete.
     groups = {}
     for pattern in PATTERNS:

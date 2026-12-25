@@ -1,18 +1,41 @@
 """Keep the launcher, locks and keys local. Bind a migrated workspace to one volume."""
+import ctypes
 import functools
 import json
+import os
 from pathlib import Path
 import plistlib
+import struct
 import subprocess
+import uuid
 
 
 class Unavailable(RuntimeError):
     pass
 
 
-@functools.lru_cache(maxsize=8)
-def volume_uuid(mount, device):
-    # Key the result by device too: a different volume can reuse the same name.
+@functools.lru_cache(maxsize=1)
+def _getattrlist():
+    # Cache the system call binding only. macOS can reuse a disk number on remount.
+    call = ctypes.CDLL(None, use_errno=True).getattrlist
+    call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+    call.restype = ctypes.c_int
+    return call
+
+
+def volume_uuid(mount):
+    # <sys/attr.h>: ATTR_BIT_MAP_COUNT, ATTR_VOL_INFO | ATTR_VOL_UUID, FSOPT_NOFOLLOW_ANY.
+    # Fetch the current volume UUID without starting diskutil per file.
+    attrs = struct.pack("=HHIIIII", 5, 0, 0, 0x80040000, 0, 0, 0)
+    result = ctypes.create_string_buffer(20)
+    try:
+        call = _getattrlist()
+    except AttributeError:
+        call = None
+    if call and call(os.fsencode(mount), attrs, result, len(result), 0x800) == 0:
+        length, value = struct.unpack("=I16s", result.raw)
+        if length == len(result) and any(value):
+            return str(uuid.UUID(bytes=value)).upper()
     data = subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", str(mount)], timeout=10)
     return plistlib.loads(data)["VolumeUUID"]
 
@@ -28,7 +51,7 @@ def layout(state):
         if not volume.is_absolute() or not volume.is_mount() or volume.resolve() != volume:
             raise ValueError
         device = volume.stat().st_dev
-        if volume_uuid(volume, device) != spec["uuid"]:
+        if volume_uuid(volume) != spec["uuid"]:
             raise ValueError
 
         def checked(relative):

@@ -1,10 +1,13 @@
+import ctypes
 import io
 import json
 from pathlib import Path
 import sqlite3
+import struct
 import tarfile
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
 import _testenv  # noqa: F401
@@ -12,6 +15,20 @@ import restore
 import rotate
 import status
 import storage
+
+
+class VolumeIdentity(unittest.TestCase):
+    def test_same_mount_and_device_do_not_reuse_old_uuid(self):
+        values = [uuid.uuid4(), uuid.uuid4()]
+        remaining = iter(values)
+
+        def read_uuid(path, attrs, result, size, options):
+            ctypes.memmove(result, struct.pack("=I16s", 20, next(remaining).bytes), size)
+            return 0
+
+        with patch.object(storage, "_getattrlist", return_value=read_uuid):
+            for value in values:
+                self.assertEqual(storage.volume_uuid(Path("/Volumes/Test")), str(value).upper())
 
 
 class ExternalStorage(unittest.TestCase):
@@ -36,7 +53,6 @@ class ExternalStorage(unittest.TestCase):
                      patch.object(storage, "volume_uuid", return_value="test-volume")]:
             item.start()
             self.addCleanup(item.stop)
-        self.addCleanup(rotate.mac_sources.cache_clear)
 
     def test_disconnect_wrong_disk_and_remount(self):
         self.assertEqual(rotate.queue_dir(), self.work / "queue")
@@ -56,6 +72,19 @@ class ExternalStorage(unittest.TestCase):
         with self.assertRaises(storage.Unavailable):
             rotate.connect()
         self.assertFalse((self.work / "index.sqlite").exists())
+
+    def test_source_and_restore_recheck_uuid_without_new_scan(self):
+        bundle = "com.tencent.qq"
+        (self.mount / "media" / bundle).mkdir(parents=True)
+        self.spec["sources"] = {bundle: "media"}
+        self.config.write_text(json.dumps(self.spec))
+        self.assertEqual(rotate.source_root(bundle), self.mount / "media")
+        with patch.object(storage, "volume_uuid", return_value="replacement"):
+            with self.assertRaises(storage.Unavailable):
+                rotate.locate(bundle + "/sample")
+            with self.assertRaises(storage.Unavailable):
+                restore.place(tarfile.TarInfo("sample"), (bundle, "sample"), io.BytesIO(), None)
+        self.assertFalse((self.mount / "media" / bundle / "sample").exists())
 
     def test_interrupted_mount_listing_is_retried_without_touching_links(self):
         temporary = self.work / "build-fixture"
