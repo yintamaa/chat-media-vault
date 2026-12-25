@@ -16,6 +16,7 @@ import random
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -43,6 +44,7 @@ MIB = 1024 ** 2
 BATCH = 64 * MIB
 LIMIT = 1000
 WEEK = 7 * 86400
+DIRECTORY_TIMEOUT = 45
 QQ_KINDS = ("Pic", "Video", "File", "Emoji", "Ptt")
 WECHAT_KINDS = ("attach", "video", "file")
 MAC_PATTERNS = [
@@ -84,15 +86,37 @@ def locate(rel):
     return source_root(rel.split("/", 1)[0]) / rel
 
 
+@contextlib.contextmanager
+def directory_deadline():
+    """Bound a single read-only directory operation. Never interrupt uploads or cleanup writes."""
+    if (sys.platform != "darwin" or threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGALRM) != signal.SIG_DFL
+            or signal.getitimer(signal.ITIMER_REAL)[0]):
+        yield
+        return
+
+    def expired(signum, frame):
+        raise TimeoutError("读取目录超时。请检查归档盘和 macOS 的应用数据或可移动宗卷访问提示，再重试。")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, DIRECTORY_TIMEOUT)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def interrupted_retry(call, attempts=5):
-    """Run call(), retrying the EINTR macOS can return when reading another app's container."""
-    for attempt in range(attempts):
-        try:
-            return call()
-        except InterruptedError:
-            if attempt == attempts - 1:
-                raise
-            time.sleep(0.1 * (attempt + 1))
+    """Retry EINTR only, without restarting the deadline or retrying denied access."""
+    with directory_deadline():
+        for attempt in range(attempts):
+            try:
+                return call()
+            except InterruptedError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
 
 
 def roots():
@@ -253,7 +277,8 @@ def queue_dir():
 
 def queued():
     """Queued packs of either format: v1 items hold manifest.json, v2 items hold meta.json."""
-    return sorted(p for p in queue_dir().iterdir()
+    folder = queue_dir()
+    return sorted(p for p in interrupted_retry(lambda: list(folder.iterdir()))
                   if (p / "manifest.json").exists() or (p / "meta.json").exists())
 
 
@@ -1183,7 +1208,7 @@ def rotate(db, force):
     if not force and last and time.time() - float(last[0]) < WEEK:
         print("本周归档已完成")
         if load_status().get("state") != "idle":
-            report(state="idle", phase="done", current=None)
+            report(state="idle", phase="done", current=None, error=None)
         return
     remote = "ChatMediaArchive-" + config["archive_id"]
     concurrent_verify = config.get("concurrent_verify", False)

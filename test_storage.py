@@ -2,13 +2,15 @@ import ctypes
 import io
 import json
 from pathlib import Path
+import signal
 import sqlite3
 import struct
 import tarfile
 import tempfile
+import time
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import _testenv  # noqa: F401
 import restore
@@ -99,6 +101,35 @@ class ExternalStorage(unittest.TestCase):
         with patch.object(Path, "iterdir", side_effect=PermissionError()):
             with self.assertRaises(PermissionError):
                 rotate.clean_workspace()
+
+    def test_blocked_directory_times_out_then_next_check_recovers(self):
+        (self.state / "recovery.key").write_bytes(b"fixture")
+        (self.state / "config.json").write_text('{"local_retention_days": null}')
+        with sqlite3.connect(self.work / "index.sqlite") as db:
+            db.execute("INSERT INTO meta VALUES('completed_v2', ?)", (str(time.time()),))
+        blocked = Mock(side_effect=lambda: time.sleep(1))
+        previous = signal.getsignal(signal.SIGALRM)
+        with patch.object(rotate.sys, "platform", "darwin"), patch.object(rotate, "DIRECTORY_TIMEOUT", 0.03), \
+                patch.object(rotate.sys, "argv", ["rotate.py", "scheduled"]):
+            with patch.object(Path, "iterdir", blocked), patch.object(rotate, "connect") as connect:
+                with self.assertRaisesRegex(TimeoutError, "读取目录超时"):
+                    rotate.main()
+                blocked.assert_called_once()
+                connect.assert_not_called()
+            self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+            self.assertFalse(status.worker_running(self.state))
+            self.assertEqual(status.load_worker(self.state)["state"], "failed")
+            rotate.main()
+        self.assertFalse(status.worker_running(self.state))
+        self.assertEqual(status.load_worker(self.state)["state"], "idle")
+        self.assertIsNone(status.load_worker(self.state)["error"])
+
+    def test_directory_deadline_preserves_an_existing_timer(self):
+        with patch.object(rotate.sys, "platform", "darwin"), \
+                patch.object(signal, "getitimer", return_value=(2, 0)), patch.object(signal, "setitimer") as timer:
+            self.assertEqual(rotate.interrupted_retry(lambda: 123), 123)
+            timer.assert_not_called()
 
     def test_reject_redirected_work_and_queue(self):
         (self.work / "queue").symlink_to(self.state)
