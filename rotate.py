@@ -109,24 +109,26 @@ def directory_deadline():
         signal.signal(signal.SIGALRM, previous)
 
 
-def interrupted_retry(call, attempts=5):
-    """Retry EINTR only, without restarting the deadline or retrying denied access."""
-    if _mac_scheduled.get():
-        # Even a second readdir in the same run can queue another macOS prompt.
-        try:
-            with directory_deadline():
-                return call()
-        except (PermissionError, InterruptedError, TimeoutError):
+def interrupted_retry(call, attempts=5, *, inside_root=False):
+    """Share one deadline across EINTR retries. Never retry a permission denial."""
+    scheduled = _mac_scheduled.get()
+    # Repeating an initial access can queue another macOS prompt. Only retry a
+    # read below an attachment root we already enumerated in this traversal.
+    if scheduled and not inside_root:
+        attempts = 1
+    try:
+        with directory_deadline():
+            for attempt in range(attempts):
+                try:
+                    return call()
+                except InterruptedError:
+                    if attempt == attempts - 1:
+                        raise
+                    time.sleep(0.1 * (attempt + 1))
+    except (PermissionError, InterruptedError, TimeoutError):
+        if scheduled:
             (STATE / status.ACCESS_PAUSE).touch(mode=0o600)
-            raise
-    with directory_deadline():
-        for attempt in range(attempts):
-            try:
-                return call()
-            except InterruptedError:
-                if attempt == attempts - 1:
-                    raise
-                time.sleep(0.1 * (attempt + 1))
+        raise
 
 
 def roots():
@@ -170,7 +172,7 @@ def walk(root, attempts=5):
         def read(directory=directory):
             with os.scandir(directory) as it:
                 return list(it)
-        entries = interrupted_retry(read, attempts)
+        entries = interrupted_retry(read, attempts, inside_root=directory != root)
         names = []
         for entry in entries:
             if entry.is_dir(follow_symlinks=False):

@@ -1,3 +1,4 @@
+import contextlib
 import ctypes
 import hashlib
 import io
@@ -158,6 +159,65 @@ class ExternalStorage(unittest.TestCase):
                 self.assertFalse(retry.exists())
                 clean.assert_not_called()
         self.assertTrue((self.state / status.ACCESS_PAUSE).exists())
+
+    def test_scheduled_scan_retries_interrupted_children_without_replaying_the_root(self):
+        (self.state / "recovery.key").write_bytes(b"fixture")
+        root = self.root / "Video"
+        month = root / "2026-04"
+        month.mkdir(parents=True)
+        (root / "first").touch()
+        (month / "second").touch()
+        seen, calls = [], []
+        real = os.scandir
+
+        def partial_read(path):
+            with real(path) as entries:
+                yield next(entries)
+                raise InterruptedError(4, "Interrupted system call")
+
+        def flaky(path):
+            if path in (root, str(month)):
+                calls.append(path)
+                if path == str(month) and calls.count(path) == 1:
+                    return contextlib.closing(partial_read(path))
+            return real(path)
+
+        def scan(db, force):
+            for _, names in rotate.walk(root):
+                seen.extend(names)
+
+        with patch.object(rotate.sys, "platform", "darwin"), patch("sys.argv", ["rotate", "scheduled"]), \
+                patch("os.scandir", side_effect=flaky), patch.object(rotate, "rotate", side_effect=scan):
+            rotate.main()
+        self.assertEqual(calls, [root, str(month), str(month)])
+        self.assertEqual(seen, ["first", "second"])
+        self.assertFalse((self.state / status.ACCESS_PAUSE).exists())
+
+    def test_scheduled_scan_stops_at_first_root_error_or_failed_child_retries(self):
+        root = self.root / "Emoji"
+        child = root / "fixture"
+        child.mkdir(parents=True)
+        pause = self.state / status.ACCESS_PAUSE
+        real = os.scandir
+        token = rotate._mac_scheduled.set(True)
+        self.addCleanup(rotate._mac_scheduled.reset, token)
+        for target, error, expected in [(root, InterruptedError, 1), (child, PermissionError, 1),
+                                        (child, TimeoutError, 1), (child, InterruptedError, 3)]:
+            with self.subTest(target=target.name, error=error):
+                pause.unlink(missing_ok=True)
+                calls = []
+
+                def blocked(path):
+                    if Path(path) == target:
+                        calls.append(path)
+                        raise error()
+                    return real(path)
+
+                with patch("os.scandir", side_effect=blocked), patch.object(rotate.time, "sleep"):
+                    with self.assertRaises(error):
+                        list(rotate.walk(root, attempts=3))
+                self.assertEqual(len(calls), expected)
+                self.assertTrue(pause.is_file())
 
     def test_volume_access_denial_pauses_but_disconnect_does_not(self):
         (self.state / "recovery.key").write_bytes(b"fixture")

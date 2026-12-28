@@ -17,7 +17,7 @@
 
 ## 常用判别
 
-- macOS 重复询问访问其他 App 数据时，区分临时迁移与每小时归档。检查 `schedule.access_paused`，为真时从安装目录的 `dashboard.command` 手动重试。不要循环启动任务。参见[目录访问](../how-it-works.md#macos-目录访问)和 [TASK-003](../../tasks/context/TASK-003.md)。
+- macOS 重复询问访问其他 App 数据时，区分临时迁移与每小时归档。检查 `schedule.access_paused`，为真且任务已退出时从安装目录的 `dashboard.command` 手动重试。重试运行期间仍保留标记，成功后自动清除。不要循环启动任务。即便系统已准许访问，读取附件子目录时仍可能收到 `EINTR`。参见[目录访问](../how-it-works.md#macos-目录访问)和 [TASK-003](../../tasks/context/TASK-003.md)。
 
 - 判断归档是否在运行、本轮是否完成：读安装目录的 `status.json`（`state`、`phase`、`run`）与
   `run.log` 末尾。`state` 为 `idle`、`phase` 为 `done` 且日志出现“本周归档已完成”，表示本轮已结束，
