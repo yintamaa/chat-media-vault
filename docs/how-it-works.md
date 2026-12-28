@@ -29,6 +29,16 @@ macOS 为 `~/Library/Application Support/ChatMediaArchive`，WSL 为 `~/.local/s
 
 macOS 上，后台任务由专属的 Chat Media Vault.app 执行，以便系统把访问其他应用数据的权限归属到它。launchd 每小时检查一次，每轮成功后间隔 7 天再运行。
 
+## macOS 目录访问
+
+每次归档都要读取微信和 QQ 的附件目录。根据 [Apple 的说明](https://developer.apple.com/videos/play/wwdc2023/10053/?time=1170)，弹窗中允许访问其他 App 的数据只在该进程运行期间有效。进程退出后，下次实际扫描可能再次询问。
+
+定时任务列目录或检查附件目录时遇到权限拒绝、中断或超时，会在本机安装目录留下 `access-paused` 标记。后续每小时检查和看板轮询都跳过归档盘与聊天目录，不再申请访问。未完成的归档不会计为成功。断盘、卷 UUID 不符或网盘故障本身不会设置该标记。
+
+确认归档盘已连接，运行安装目录中的 `dashboard.command`，点「重试访问」并在场处理系统提示。只放行一次检查，成功后恢复原计划。失败时仍暂停。直接用 `launchctl kickstart` 不会解除暂停。无需重新登录网盘或重启迁移。
+
+如果需要无人值守归档，可以自行在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中添加 `~/Library/Application Support/ChatMediaArchive/Chat Media Vault.app`。点「+」后按 ⇧⌘G 可粘贴路径。该权限覆盖其他应用的私有文件，范围大于聊天附件，参见 [Apple 的权限说明](https://support.apple.com/zh-cn/guide/mac-help/mchl211c911f/mac)。不想扩大权限时，可在归档时手动确认。不要给终端或通用 Python 解释器添加此权限。
+
 ## 本机清理
 
 `config.json` 中的 `local_retention_days` 默认为 `null`，即保留全部本机原件。设为 30 或 90 等不小于 7 的天数后，超过该天数、已归档且内容未变的本机原件会被删除，分两处进行：
@@ -66,7 +76,7 @@ rm "$HOME/Library/LaunchAgents/$LABEL.plist"
 }
 ```
 
-volume 是实际挂载点，uuid 从 diskutil info -plist 读取。workspace 和每个来源目录均相对于该卷。每台电脑独立使用自己的工作目录。macOS 可能把同一设备号分配给新插入的同名盘。程序在打开工作目录和定位附件时重新读取卷 UUID。挂载点、卷 UUID、目录或既有索引检查失败时，任务会停止并提示重新挂载。首次访问可移动宗卷可能需要本人确认。macOS 后台任务在主线程列出工作目录和附件目录时，单次读取等待 45 秒仍未返回就报错并释放锁。请检查外置盘和系统访问提示，确认后可从看板重试，或等下一次每小时检查。该时限不用于打包、上传、回读或删除文件。索引、暂存包及验证用临时目录随盘移动，定时任务、运行日志、授权及恢复密钥留在本机。不要运行中拔盘。
+volume 是实际挂载点，uuid 从 diskutil info -plist 读取。workspace 和每个来源目录均相对于该卷。每台电脑独立使用自己的工作目录。macOS 可能把同一设备号分配给新插入的同名盘。程序在打开工作目录和定位附件时重新读取卷 UUID。挂载点、卷 UUID、目录或既有索引检查失败时，任务会停止并提示重新挂载。首次访问可移动宗卷可能需要本人确认。macOS 后台任务在主线程列出工作目录和附件目录时，单次读取等待 45 秒仍未返回就报错并释放锁。出现「等待手动重试」时请按上文的[目录访问说明](#macos-目录访问)恢复。该时限不用于打包、上传、回读或删除文件。索引、暂存包及验证用临时目录随盘移动，定时任务、运行日志、授权及恢复密钥留在本机。不要运行中拔盘。
 
 sources 为空时从原位置读附件。仅在客户端验证通过后，按产品加入 com.tencent.qq 或 com.tencent.xinWeChat。普通目录使用保留原容器相对结构的外置基目录。每个来源必须覆盖该产品全部账号和附件类型。示例中若 com.tencent.qq 对应 Media/Chat/QQ/.history，则扫描 Media/Chat/QQ/.history/com.tencent.qq/Data/Library/Application Support/QQ 下的账号。恢复到原位、清理和取包使用同一物理根，路径内部仍拒绝符号链接。不要将普通下载目录作为归档来源。
 

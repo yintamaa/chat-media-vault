@@ -16,11 +16,14 @@ import time
 import storage
 
 SCHEMA = 1
+ACCESS_PAUSE = "access-paused"
+ACCESS_RETRY = "access-retry"
 WEEK = 7 * 86400
 SPEED_WINDOW = 10
 PHASES = {
     "binding": "连接网盘",
     "key-backup": "备份恢复密钥",
+    "checking-folders": "检查附件目录",
     "scanning": "扫描附件",
     "packing": "打包加密",
     "uploading": "上传",
@@ -141,11 +144,16 @@ def build(state, config=None):
             config = json.loads((state / "config.json").read_text())
         except (OSError, ValueError):
             config = {}
-    try:
-        cloud, completed = index_totals(state)
-    except storage.Unavailable as exc:
-        cloud, completed = dict(packs=0, files=0, bytes=0), None
-        worker = dict(worker, state="failed", phase=None, error=dict(at=time.time(), message=str(exc)))
+    paused = (state / ACCESS_PAUSE).exists()
+    if paused:
+        # Dashboard polling must not ask for access to the external index either.
+        cloud, completed = dict(packs=None, files=None, bytes=None), None
+    else:
+        try:
+            cloud, completed = index_totals(state)
+        except storage.Unavailable as exc:
+            cloud, completed = dict(packs=0, files=0, bytes=0), None
+            worker = dict(worker, state="failed", phase=None, error=dict(at=time.time(), message=str(exc)))
     packs = worker.get("recent_packs") or []
     run = worker.get("run") or {}
     scan = worker.get("scan")
@@ -196,7 +204,7 @@ def build(state, config=None):
         cloud=cloud,
         recent_packs=packs,
         settings=dict(concurrent_verify=config.get("concurrent_verify") is True),
-        schedule=dict(last_completed_at=completed,
+        schedule=dict(access_paused=paused, last_completed_at=completed,
                       next_due_at=completed + WEEK if completed else None,
                       local_retention_days=config.get("local_retention_days")),
         error=error,

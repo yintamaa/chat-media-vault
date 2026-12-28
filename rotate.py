@@ -2,6 +2,7 @@
 """Archive QQ and WeChat attachments in independently recoverable encrypted batches."""
 import argparse
 import contextlib
+import contextvars
 from decimal import Decimal
 import datetime
 import fcntl
@@ -45,6 +46,7 @@ BATCH = 64 * MIB
 LIMIT = 1000
 WEEK = 7 * 86400
 DIRECTORY_TIMEOUT = 45
+_mac_scheduled = contextvars.ContextVar("mac_scheduled", default=False)
 QQ_KINDS = ("Pic", "Video", "File", "Emoji", "Ptt")
 WECHAT_KINDS = ("attach", "video", "file")
 MAC_PATTERNS = [
@@ -109,6 +111,14 @@ def directory_deadline():
 
 def interrupted_retry(call, attempts=5):
     """Retry EINTR only, without restarting the deadline or retrying denied access."""
+    if _mac_scheduled.get():
+        # Even a second readdir in the same run can queue another macOS prompt.
+        try:
+            with directory_deadline():
+                return call()
+        except (PermissionError, InterruptedError, TimeoutError):
+            (STATE / status.ACCESS_PAUSE).touch(mode=0o600)
+            raise
     with directory_deadline():
         for attempt in range(attempts):
             try:
@@ -1247,6 +1257,7 @@ def rotate(db, force):
     prepare_v2(db, device)
     report(phase="key-backup")
     backup_key(db, V2_ROOT + "/keys")
+    report(phase="checking-folders")
     if not list(roots()):
         if WSL:
             raise RuntimeError(f"未能读取 QQ 或微信附件目录。请确认本机存在附件，或在 {STATE / 'windows.json'} 中修改数据目录。")
@@ -1324,6 +1335,17 @@ def clean_workspace():
             shutil.rmtree(tmp)
 
 
+def consume_access_retry():
+    """Accept only a recent, one-shot request. An old kickstart must not unpause a later check."""
+    request = STATE / status.ACCESS_RETRY
+    try:
+        requested = request.stat().st_mtime
+        request.unlink()
+    except FileNotFoundError:
+        return False
+    return 0 <= time.time() - requested <= 60
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["init", "scan", "run", "scheduled", "backup-key", "show-passphrase",
@@ -1372,6 +1394,11 @@ def main():
                     json.dump({"archive_id": uuid.uuid4().hex[:16],
                                "local_retention_days": None}, cfg, indent=2)
             return
+        scheduled = action == "scheduled" and sys.platform == "darwin" and not WSL
+        paused = scheduled and (STATE / status.ACCESS_PAUSE).exists()
+        if paused and not consume_access_retry():
+            return
+        token = _mac_scheduled.set(scheduled)
         try:
             if not (STATE / "recovery.key").is_file():
                 raise RuntimeError("请从备份恢复 recovery.key")
@@ -1385,10 +1412,17 @@ def main():
                     print(f"已从网盘清单补回 {packs} 个包、{files} 个本机附件的索引", flush=True)
                     return
                 rotate(db, action == "run")
+            if paused:
+                (STATE / status.ACCESS_PAUSE).unlink(missing_ok=True)
         except BaseException as exc:
+            if scheduled and isinstance(exc, storage.Unavailable) and isinstance(
+                    exc.__cause__, (PermissionError, InterruptedError, TimeoutError)):
+                (STATE / status.ACCESS_PAUSE).touch(mode=0o600)
             report(state="failed", current=None, activities={},
                    error=dict(at=time.time(), message=str(exc) or type(exc).__name__))
             raise
+        finally:
+            _mac_scheduled.reset(token)
 
 
 if __name__ == "__main__":

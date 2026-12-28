@@ -82,7 +82,18 @@ def start_worker(state):
         command = ["schtasks.exe", "/Run", "/TN", label]
     else:
         command = ["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/{label}"]
-    subprocess.run(command, check=True, capture_output=True, timeout=30)
+    retry = not rotate.WSL and (state / status.ACCESS_PAUSE).exists()
+    request = state / status.ACCESS_RETRY
+    if retry:
+        if status.worker_running(state):
+            return
+        request.touch(mode=0o600)
+    try:
+        subprocess.run(command, check=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        if retry:
+            request.unlink(missing_ok=True)
+        raise
 
 
 class Handler(BaseHTTPRequestHandler):

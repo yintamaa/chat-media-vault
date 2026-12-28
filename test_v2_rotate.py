@@ -13,6 +13,7 @@ from unittest.mock import patch
 import _testenv  # noqa: F401  (must precede project imports)
 import restore
 import rotate
+import status
 
 QQ_ACCOUNT = "nt_qq_0123456789abcdef"
 WX_ACCOUNT = "wxid_abcdefgh1234_de72"
@@ -123,6 +124,40 @@ class V2Harness(unittest.TestCase):
 
 
 class V2RotateTest(V2Harness):
+    def test_denied_chat_folder_pauses_hourly_checks_until_one_successful_retry(self):
+        path = self.write(self.qq("Pic/2025-05/Ori/a.jpg"), b"fixture")
+        real_iterdir = Path.iterdir
+        blocked = []
+
+        def deny_qq(folder):
+            if self.base in folder.parents:
+                blocked.append(folder)
+                raise PermissionError("denied")
+            return real_iterdir(folder)
+
+        with patch("sys.argv", ["rotate", "scheduled"]), patch("sys.platform", "darwin"), \
+                patch.object(rotate, "drive", side_effect=self.drive), patch.object(rotate, "backup_key") as key, \
+                patch.object(rotate, "candidates", side_effect=self.candidates):
+            with patch.object(Path, "iterdir", deny_qq):
+                with self.assertRaises(PermissionError):
+                    rotate.main()
+                self.assertEqual(status.load_worker(self.state)["phase"], "checking-folders")
+                for _ in range(3):
+                    rotate.main()
+                key.assert_called_once()
+                self.assertEqual(len(blocked), 1)
+                self.assertEqual(self.query("SELECT value FROM meta WHERE key='completed_v2'"), [])
+                self.assertEqual(self.cloud_packs(), [])
+            (self.state / status.ACCESS_RETRY).touch()
+            rotate.main()
+            self.assertEqual(status.load_worker(self.state)["state"], "idle")
+            self.assertFalse((self.state / status.ACCESS_PAUSE).exists())
+            self.assertFalse((self.state / status.ACCESS_RETRY).exists())
+            self.assertEqual(len(self.cloud_packs()), 1)
+            self.assertEqual(path.read_bytes(), b"fixture")
+            rotate.main()
+            self.assertEqual(key.call_count, 2)
+
     def test_a_run_archives_everything_in_the_v2_layout_and_restores_byte_for_byte(self):
         sources = {self.qq("Pic/2025-05/Ori/a.jpg"): os.urandom(5000), self.qq("Ptt/2025-05/Ori/v.amr"): b"voice",
                    self.qq("Pic/2025-06/Ori/b.jpg"): os.urandom(3000),

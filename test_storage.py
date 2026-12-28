@@ -2,6 +2,7 @@ import ctypes
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import signal
 import sqlite3
@@ -14,6 +15,7 @@ import uuid
 from unittest.mock import Mock, patch
 
 import _testenv  # noqa: F401
+import dashboard
 import restore
 import rotate
 import status
@@ -103,7 +105,7 @@ class ExternalStorage(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 rotate.clean_workspace()
 
-    def test_blocked_directory_times_out_then_next_check_recovers(self):
+    def test_blocked_directory_times_out_then_waits_for_manual_retry(self):
         (self.state / "recovery.key").write_bytes(b"fixture")
         (self.state / "config.json").write_text('{"local_retention_days": null}')
         with sqlite3.connect(self.work / "index.sqlite") as db:
@@ -121,10 +123,66 @@ class ExternalStorage(unittest.TestCase):
             self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
             self.assertFalse(status.worker_running(self.state))
             self.assertEqual(status.load_worker(self.state)["state"], "failed")
+            with patch.object(storage, "layout") as layout:
+                rotate.main()
+                rotate.main()
+                data = status.build(self.state)
+                self.assertTrue(data["schedule"]["access_paused"])
+                self.assertIsNone(data["cloud"]["packs"])
+                layout.assert_not_called()
+            (self.state / "service-label").write_text("io.example.cmv")
+            with patch.object(dashboard.subprocess, "run") as launch:
+                dashboard.start_worker(self.state)
+                launch.assert_called_once()
             rotate.main()
         self.assertFalse(status.worker_running(self.state))
+        self.assertFalse(status.build(self.state)["schedule"]["access_paused"])
         self.assertEqual(status.load_worker(self.state)["state"], "idle")
         self.assertIsNone(status.load_worker(self.state)["error"])
+
+    def test_denied_and_interrupted_access_each_make_only_one_attempt(self):
+        (self.state / "recovery.key").write_bytes(b"fixture")
+        retry = self.state / status.ACCESS_RETRY
+        with patch.object(rotate.sys, "platform", "darwin"), patch("sys.argv", ["rotate", "scheduled"]):
+            for error in (PermissionError, InterruptedError):
+                with patch.object(Path, "iterdir", side_effect=error) as listing:
+                    with self.assertRaises(error):
+                        rotate.main()
+                    self.assertFalse(retry.exists())
+                    rotate.main()
+                    listing.assert_called_once()
+                retry.touch()
+            os.utime(retry, (1, 1))
+            with patch.object(rotate, "clean_workspace") as clean:
+                rotate.main()
+                self.assertFalse(retry.exists())
+                clean.assert_not_called()
+        self.assertTrue((self.state / status.ACCESS_PAUSE).exists())
+
+    def test_volume_access_denial_pauses_but_disconnect_does_not(self):
+        (self.state / "recovery.key").write_bytes(b"fixture")
+        marker = self.state / status.ACCESS_PAUSE
+        with patch.object(rotate.sys, "platform", "darwin"), patch("sys.argv", ["rotate", "scheduled"]):
+            with patch.object(storage, "disk", side_effect=FileNotFoundError):
+                with self.assertRaises(storage.Unavailable):
+                    rotate.main()
+                self.assertFalse(marker.exists())
+            with patch.object(storage, "disk", side_effect=PermissionError) as disk:
+                with self.assertRaises(storage.Unavailable):
+                    rotate.main()
+                rotate.main()
+                disk.assert_called_once()
+                self.assertTrue(marker.exists())
+
+    def test_transfer_timeout_still_retries_on_schedule(self):
+        (self.state / "recovery.key").write_bytes(b"fixture")
+        with patch.object(rotate.sys, "platform", "darwin"), patch("sys.argv", ["rotate", "scheduled"]), \
+                patch.object(rotate, "rotate", side_effect=TimeoutError("network")) as worker:
+            for _ in range(2):
+                with self.assertRaisesRegex(TimeoutError, "network"):
+                    rotate.main()
+            self.assertEqual(worker.call_count, 2)
+            self.assertFalse((self.state / status.ACCESS_PAUSE).exists())
 
     def test_directory_deadline_preserves_an_existing_timer(self):
         with patch.object(rotate.sys, "platform", "darwin"), \

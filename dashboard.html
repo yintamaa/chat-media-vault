@@ -358,7 +358,9 @@ function render(s, version) {
   const w = s.worker, p = s.progress, sp = s.speed;
   const pill = $("state");
   pill.querySelector(".dot").className = "dot " + w.state;
-  pill.querySelector("b").textContent = STATE_LABEL[w.state] || w.state;
+  const paused = s.schedule.access_paused && w.state !== "running";
+  pill.querySelector("b").textContent = paused ? "等待手动重试" : STATE_LABEL[w.state] || w.state;
+  $("run").textContent = paused ? "重试访问" : "立即运行";
   $("state-phase").textContent = w.state === "running" && w.phase_label ? "· " + w.phase_label : "";
 
   if (!p) {
@@ -400,7 +402,7 @@ function render(s, version) {
   if (!savingSetting && s.settings && version === settingsVersion) $("cv").checked = !!s.settings.concurrent_verify;
   const sc = s.schedule;
   $("s-last").textContent = when(sc.last_completed_at);
-  $("s-next").textContent = w.state === "running" ? "本轮进行中" : sc.next_due_at ? "约 " + when(sc.next_due_at) : "下一次每小时检查时";
+  $("s-next").textContent = paused ? "等待手动重试" : w.state === "running" ? "本轮进行中" : sc.next_due_at ? "约 " + when(sc.next_due_at) : "下一次每小时检查时";
   $("s-keep").textContent = sc.local_retention_days == null ? "保留全部本机原件" : `清理 ${sc.local_retention_days} 天前且已校验的原件`;
   $("s-updated").textContent = when(w.updated_at);
 
@@ -439,6 +441,9 @@ function renderNow(s) {
         `<div class="row"><span><i style="background:${STAGE_COLOR[a.stage] || "var(--ink-3)"}"></i><b>${esc(a.stage_label || a.stage)}</b> · ${bytes(a.bytes)}</span>` +
         `<span>${a.stage === "ready" || a.stage === "uploaded" ? "排队中" : "已用 " + duration(now - a.stage_started_at, true)}</span></div>`).join("");
     }
+  } else if (s.schedule.access_paused) {
+    $("now").textContent = "目录访问受阻，已暂停自动重试";
+    $("now-meta").textContent = TOKEN ? "确认归档盘已连接，点「重试访问」并处理系统提示。成功后恢复定时归档。" : "请从 dashboard.command 打开看板后点「重试访问」。";
   } else if (w.state === "failed") {
     $("now").textContent = "上次运行未完成";
     $("now-meta").textContent = "将在下一次每小时检查时重试";

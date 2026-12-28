@@ -232,6 +232,24 @@ class DashboardTest(unittest.TestCase):
             self.assertEqual(code, 202)
             start.assert_called_once()
 
+    def test_access_retry_requires_authorization_and_a_successful_launch(self):
+        paused = self.state / status.ACCESS_PAUSE
+        paused.touch()
+        retry = self.state / status.ACCESS_RETRY
+        auth = {"Authorization": "Bearer " + self.token}
+        with patch.object(dashboard.rotate, "WSL", False), patch.object(dashboard.subprocess, "run") as launch:
+            self.assertEqual(self.request("POST", "/api/run")[0], 401)
+            launch.assert_not_called()
+            self.assertFalse(retry.exists())
+            launch.side_effect = OSError("launch failed")
+            self.assertEqual(self.request("POST", "/api/run", headers=auth)[0], 502)
+            self.assertFalse(retry.exists())
+            self.assertTrue(paused.exists())
+            launch.side_effect = None
+            self.assertEqual(self.request("POST", "/api/run", headers=auth)[0], 202)
+            self.assertTrue(retry.exists())
+            self.assertTrue(paused.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

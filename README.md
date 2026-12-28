@@ -23,7 +23,9 @@ cd chat-media-vault
 open -a Terminal "$HOME/Library/Application Support/ChatMediaArchive/authorize.command"
 ```
 
-在终端确认百度官方安全提示并完成网页授权后，归档立即开始。macOS 询问是否允许访问其他应用的数据时，请选择允许。此后每小时检查一次，每轮完成后间隔 7 天再运行。
+在终端确认百度官方安全提示并完成网页授权后，归档立即开始。首次访问微信、QQ 的附件目录时，macOS 可能询问是否允许访问其他 App 的数据。只在确定要归档这些附件时允许。后台每小时检查一次，每轮完成后间隔 7 天再运行。
+
+如果访问被拒绝、中断或超时，后台会暂停自动重试。准备好后，运行安装目录中的 `dashboard.command`，点「重试访问」并处理系统提示。成功后恢复原计划。详见[macOS 目录访问](docs/how-it-works.md#macos-目录访问)。
 
 ## 常用操作
 
@@ -32,7 +34,7 @@ open -a Terminal "$HOME/Library/Application Support/ChatMediaArchive/authorize.c
 | 操作 | 方式 |
 | --- | --- |
 | 查看进度 | 运行 `dashboard.command`，在浏览器中打开看板 |
-| 立即运行 | `launchctl kickstart "gui/$(id -u)/$(cat service-label)"` |
+| 立即检查或重试访问 | 运行 `dashboard.command`，点「立即运行」或「重试访问」 |
 | 恢复附件 | 双击 `restore.command`，选择归档和目标位置 |
 | 清理本机原件 | 在 `config.json` 中将 `local_retention_days` 设为 30 或 90 |
 | 查看日志 | `run.log`、`error.log` |
